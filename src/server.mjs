@@ -383,7 +383,7 @@ async function discoverPoolsFromGecko(diag = null) {
   return outMap;
 }
 
-async function fetchActivePoolsFromGecko(poolAddrs) {
+async function fetchActivePoolsFromGecko(poolAddrs, activeTradesList = []) {
   const byPool = new Map();
   if (!poolAddrs.length) return byPool;
   const uniq = [...new Set(poolAddrs.filter(Boolean))];
@@ -394,19 +394,63 @@ async function fetchActivePoolsFromGecko(poolAddrs) {
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(9000),
       });
-      if (!r.ok) continue;
-      const j = await r.json();
-      for (const item of j?.data || []) {
-        const a = item.attributes || {};
-        if (a.address) {
+      if (r.ok) {
+        const j = await r.json();
+        for (const item of j?.data || []) {
+          const a = item.attributes || {};
+          if (a.address) {
+            byPool.set(a.address, {
+              priceUsd: Number(a.base_token_price_usd || 0),
+              mc: Number(a.fdv_usd || a.market_cap_usd || 0),
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // Fallback per missing pool using single pool fetch or Jupiter lite-api / price check
+  for (const addr of uniq) {
+    if (byPool.has(addr)) continue;
+    try {
+      await sleep(300);
+      const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${addr}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (r.ok) {
+        const a = (await r.json())?.data?.attributes || {};
+        if (a.address && Number(a.base_token_price_usd) > 0) {
           byPool.set(a.address, {
-            priceUsd: Number(a.base_token_price_usd || 0),
+            priceUsd: Number(a.base_token_price_usd),
             mc: Number(a.fdv_usd || a.market_cap_usd || 0),
           });
         }
       }
     } catch {}
   }
+
+  // Fallback #2 via Jupiter Price API v2 if any active trade CA still missing
+  const missingTrades = activeTradesList.filter((t) => !byPool.has(t.poolAddress));
+  if (missingTrades.length) {
+    try {
+      const ids = missingTrades.map((t) => t.ca).join(',');
+      const jr = await fetch(`https://lite-api.jup.ag/price/v2?ids=${ids}`, { signal: AbortSignal.timeout(8000) });
+      if (jr.ok) {
+        const jj = await jr.json();
+        for (const t of missingTrades) {
+          const jp = Number(jj?.data?.[t.ca]?.price || 0);
+          if (jp > 0 && t.entryPriceUsd > 0) {
+            byPool.set(t.poolAddress, {
+              priceUsd: jp,
+              mc: Math.round(t.entryMc * (jp / t.entryPriceUsd)),
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
   return byPool;
 }
 
@@ -422,7 +466,7 @@ async function traderLoop() {
 
       // 1. Monitor active trades every 20s via GeckoTerminal batch pools/multi
       if (state.activeTrades.length > 0) {
-        const poolsMap = await fetchActivePoolsFromGecko(state.activeTrades.map((t) => t.poolAddress));
+        const poolsMap = await fetchActivePoolsFromGecko(state.activeTrades.map((t) => t.poolAddress), state.activeTrades);
         const remaining = [];
         let changed = false;
 
@@ -681,11 +725,10 @@ const server = http.createServer((req, res) => {
         const first = [...poolsMap.values()].sort((a, b) => b.vol1h - a.vol1h)[0];
         let rangeOk = false, rpcOk = false, multiOk = false, sample = null;
         if (first) {
-          const [rng, safe, multi] = await Promise.all([
-            fetch2hRange(first.ca, first.pairAddress, first.priceUsd),
-            checkSafetyCached(first.ca),
-            fetchActivePoolsFromGecko([first.pairAddress]),
-          ]);
+          const rng = await fetch2hRange(first.ca, first.pairAddress, first.priceUsd);
+          const safe = await checkSafetyCached(first.ca);
+          await sleep(400);
+          const multi = await fetchActivePoolsFromGecko([first.pairAddress], [{ ca: first.ca, poolAddress: first.pairAddress, entryPriceUsd: first.priceUsd, entryMc: first.mc }]);
           rangeOk = Boolean(rng && rng.highUsd > 0 && rng.lowUsd > 0);
           rpcOk = safe.top10Pct !== null;
           multiOk = multi.has(first.pairAddress);
