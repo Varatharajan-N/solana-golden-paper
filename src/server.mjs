@@ -258,7 +258,7 @@ async function getHeliusSwapPrices(ca, limit = 100) {
       for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === 'So11111111111111111111111111111111111111112') wPost += Number(b.uiTokenAmount?.uiAmount || 0);
       const nat = ((tx.meta?.postBalances?.[0] || 0) - (tx.meta?.preBalances?.[0] || 0)) / 1e9;
       const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
-      if (solAmt >= 0.03 && solAmt <= 50) {
+      if (solAmt >= 0.005 && solAmt <= 100) {
         const pSol = (solAmt / tokDelta) * 1_000_000;
         if (pSol > 0 && pSol < 500) prices.push(pSol);
       }
@@ -507,7 +507,7 @@ async function discoverPoolsFromGecko(diag = null) {
 
   // Automatic Helius AMM Fallback if GeckoTerminal shared-IP 429s!
   if (outMap.size === 0) {
-    const heliusMap = await discoverPoolsFromHelius(diag ? 3 : 5);
+    const heliusMap = await discoverPoolsFromHelius(diag ? 6 : 8);
     for (const [k, v] of heliusMap.entries()) outMap.set(k, v);
     if (diag) diag.push({ u: 'helius_pumpswap_amm_fallback', status: 200, pools: heliusMap.size });
   }
@@ -544,8 +544,8 @@ async function fetchActivePoolsFromGecko(poolAddrs, activeTradesList = []) {
   // Fallback per missing active trade using direct Helius on-chain latest swaps (NEVER 429s!)
   for (const t of activeTradesList) {
     if (byPool.has(t.poolAddress)) continue;
-    const prices = await getHeliusSwapPrices(t.ca, 12);
-    if (prices.length >= 2) {
+    const prices = await getHeliusSwapPrices(t.ca, 40);
+    if (prices.length >= 1) {
       const top3 = prices.slice(0, Math.min(5, prices.length)).sort((a, b) => a - b);
       const medSolPer1M = top3[Math.floor(top3.length / 2)];
       const estPriceUsd = (medSolPer1M / 1_000_000) * lastSolUsd;
