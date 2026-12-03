@@ -656,6 +656,22 @@ const server = http.createServer((req, res) => {
   if (req.url === '/selftest') {
     (async () => {
       try {
+        const urlDiagnostics = [];
+        const testUrls = [
+          'https://api.dexscreener.com/token-boosts/latest/v1',
+          'https://api.dexscreener.com/latest/dex/search?q=pumpswap',
+          'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
+        ];
+        for (const u of testUrls) {
+          try {
+            const r = await fetch(u, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+            const txt = await r.text();
+            urlDiagnostics.push({ u: u.slice(8, 52), status: r.status, len: txt.length, head: txt.slice(0, 80) });
+          } catch (e) {
+            urlDiagnostics.push({ u: u.slice(8, 52), err: `${e.name}: ${e.message}` });
+          }
+        }
+        const rpcHealth = await rpcCall('getSlot', []);
         const cas = await discoverCandidates();
         const pairsMap = await fetchPairsMap(cas.slice(0, 30));
         const first = [...pairsMap.entries()].sort((a, b) => Number(b[1].volume?.h1 || 0) - Number(a[1].volume?.h1 || 0))[0];
@@ -671,7 +687,7 @@ const server = http.createServer((req, res) => {
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: Boolean(cas.length && pairsMap.size && rangeOk && rpcOk), discovered: cas.length, dexPairs: pairsMap.size, rangeOk, rpcOk, stateBackupConfigured: Boolean(process.env.STATE_REPO && process.env.STATE_TOKEN), sample }));
+        res.end(JSON.stringify({ ok: Boolean(cas.length && pairsMap.size && rangeOk && rpcOk), discovered: cas.length, dexPairs: pairsMap.size, rangeOk, rpcOk, rpcSlot: rpcHealth, urlDiagnostics, sample }));
       } catch (e) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: e.message }));
