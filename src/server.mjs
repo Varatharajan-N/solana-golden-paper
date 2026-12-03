@@ -21,11 +21,11 @@ const CONFIG = {
   scanIntervalMs: 120_000,    // Scan every 2 mins (fits Helius 1M/mo free tier cleanly!)
   pricePollMs: 25_000,
   minAgeMin: 8,
-  maxAgeMin: 120,
-  minMcUsd: 60_000,
-  maxMcUsd: 500_000,
-  minLiqUsd: 18_000,
-  minVol1hUsd: 25_000,
+  maxAgeMin: 240,             // Up to 4 hours fresh!
+  minMcUsd: 50_000,
+  maxMcUsd: 600_000,
+  minLiqUsd: 15_000,          // $15K+ (verified 55.6% WR in 120-coin study)
+  minVol1hUsd: 20_000,
   maxTop10Pct: 20.0,
   dipMinPct: -35.0,   // Golden Rule 1: Shallow Dip (-20% to -35%)
   dipMaxPct: -20.0,
@@ -420,6 +420,9 @@ async function inspectTokenViaHelius(ca) {
   }
 
   if (allPrices.length < 5) return null;
+  const newestTs = allPrices[0]?.t || 0;
+  const oldestTs = allPrices[allPrices.length - 1]?.t || 0;
+  const heliusSpanSec = newestTs - oldestTs;
   const curSlice = allPrices.slice(0, 5).map((x) => x.pSol).sort((a, b) => a - b);
   const curSolPer1M = curSlice[Math.floor(curSlice.length / 2)];
   const priceUsd = (curSolPer1M / 1_000_000) * lastSolUsd;
@@ -428,13 +431,15 @@ async function inspectTokenViaHelius(ca) {
   const lowSol = sortedAll[Math.floor(sortedAll.length * 0.08)];
   const highSol = sortedAll[Math.floor(sortedAll.length * 0.95)];
 
-  // Cache 2h range immediately so no second RPC fetch needed!
-  ohlcvCache.set(ca, {
-    highUsd: Math.max(priceUsd, (highSol / 1_000_000) * lastSolUsd),
-    lowUsd: Math.min(priceUsd, (lowSol / 1_000_000) * lastSolUsd),
-    source: 'helius_amm',
-    ts: Date.now(),
-  });
+  // Only cache Helius 2h range if those 100 txs span >= 10 mins; otherwise fetch2hRange tries Gecko OHLCV first!
+  if (heliusSpanSec >= 600) {
+    ohlcvCache.set(ca, {
+      highUsd: Math.max(priceUsd, (highSol / 1_000_000) * lastSolUsd),
+      lowUsd: Math.min(priceUsd, (lowSol / 1_000_000) * lastSolUsd),
+      source: 'helius_amm',
+      ts: Date.now(),
+    });
+  }
 
   const p5 = prices5mAgo.length ? prices5mAgo.sort((a, b) => a - b)[Math.floor(prices5mAgo.length / 2)] : curSolPer1M;
   const chg5m = p5 > 0 ? ((curSolPer1M - p5) / p5) * 100 : 0;
@@ -490,6 +495,7 @@ async function discoverPoolsFromHelius(maxTokens = 5) {
 async function discoverPoolsFromGecko(diag = null) {
   const outMap = new Map();
   const urls = [
+    'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1&include=base_token',
     'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&include=base_token',
     'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token',
   ];
@@ -505,12 +511,12 @@ async function discoverPoolsFromGecko(diag = null) {
     if (diag) diag.push({ u: primary.slice(-36), err: e.message });
   }
 
-  // Automatic Helius AMM Fallback if GeckoTerminal shared-IP 429s!
-  if (outMap.size === 0) {
-    const heliusMap = await discoverPoolsFromHelius(diag ? 6 : 8);
-    for (const [k, v] of heliusMap.entries()) outMap.set(k, v);
-    if (diag) diag.push({ u: 'helius_pumpswap_amm_fallback', status: 200, pools: heliusMap.size });
+  // ALWAYS run Helius PumpSwap AMM live discovery too (covers the 8m-240m sweet spot Gecko misses!)
+  const heliusMap = await discoverPoolsFromHelius(diag ? 6 : 10);
+  for (const [k, v] of heliusMap.entries()) {
+    if (!outMap.has(k)) outMap.set(k, v);
   }
+  if (diag) diag.push({ u: 'helius_pumpswap_amm', status: 200, pools: heliusMap.size });
   return outMap;
 }
 
@@ -683,9 +689,9 @@ async function traderLoop() {
               p.mc <= CONFIG.maxMcUsd &&
               p.liq >= CONFIG.minLiqUsd &&
               p.vol1h >= CONFIG.minVol1hUsd &&
-              p.buys5 >= Math.max(8, p.sells5 * 1.0) &&
-              p.chg5m >= -5 &&
-              p.chg5m <= 30
+              p.buys5 >= Math.max(4, p.sells5 * 0.85) &&
+              p.chg5m >= -8 &&
+              p.chg5m <= 35
             ) {
               qualified.push({ ...p, ageMin: Math.round(ageMin) });
             }
@@ -693,6 +699,10 @@ async function traderLoop() {
 
           state.lastScanCandidates = qualified.length;
           qualified.sort((a, b) => b.vol1h - a.vol1h);
+          if (qualified.length > 0 || scanCycleIdx % 3 === 1) {
+            const topNames = qualified.slice(0, 4).map((x) => `${x.symbol}(${x.ageMin}m,$${Math.round(x.mc / 1000)}K)`).join(', ');
+            addLog(`Scan: ${poolsMap.size} pools -> ${qualified.length} in MC/Age/Vol zone${topNames ? ' [' + topNames + ']' : ''}`);
+          }
 
           for (const cand of qualified.slice(0, 6)) {
             if (state.activeTrades.length >= CONFIG.maxOpenTrades) break;
@@ -700,12 +710,18 @@ async function traderLoop() {
             if (!priceUsd) continue;
 
             const rng = await fetch2hRange(cand.ca, cand.pairAddress, priceUsd);
-            if (!rng || !rng.highUsd || !rng.lowUsd) continue;
+            if (!rng || !rng.highUsd || !rng.lowUsd) {
+              addLog(`[SKIP NO-RANGE] ${cand.symbol}: couldn't fetch 2h range`);
+              continue;
+            }
             const dipPct = ((priceUsd - rng.highUsd) / rng.highUsd) * 100;
             const multFromLow = priceUsd / rng.lowUsd;
 
             // Rule 1 (Shallow Dip -20..-35%) & Rule 4 (<2.5x from low)
-            if (dipPct > CONFIG.dipMaxPct || dipPct < CONFIG.dipMinPct) continue;
+            if (dipPct > CONFIG.dipMaxPct || dipPct < CONFIG.dipMinPct) {
+              addLog(`[SKIP DIP] ${cand.symbol}: dip ${dipPct.toFixed(1)}% (need -20..-35%)`);
+              continue;
+            }
             if (multFromLow > CONFIG.maxMultFromLow) {
               addLog(`[SKIP >2.5x] ${cand.symbol}: ${multFromLow.toFixed(1)}x from 2h low`);
               continue;
