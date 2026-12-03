@@ -242,14 +242,14 @@ async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
     let pool = pairAddr;
     await sleep(300);
     let r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+      headers: { Accept: 'application/json' },
       signal: AbortSignal.timeout(8000),
     });
     geckoStatus = r.status;
     if (!r.ok) {
       await sleep(300);
       const pr = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
-        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(8000),
       });
       if (pr.ok) {
@@ -258,7 +258,7 @@ async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
         if (pool) {
           await sleep(300);
           r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
-            headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+            headers: { Accept: 'application/json' },
             signal: AbortSignal.timeout(8000),
           });
           geckoStatus = r.status;
@@ -361,7 +361,7 @@ function parseGeckoPoolsResponse(j, outMap) {
   }
 }
 
-async function discoverPoolsFromGecko() {
+async function discoverPoolsFromGecko(diag = null) {
   const outMap = new Map();
   const urls = [
     'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token',
@@ -370,12 +370,15 @@ async function discoverPoolsFromGecko() {
   ];
   for (const u of urls) {
     try {
-      const r = await fetch(u, { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(9000) });
+      const r = await fetch(u, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(9000) });
+      if (diag) diag.push({ u: u.slice(-36), status: r.status });
       if (!r.ok) continue;
       const j = await r.json();
       parseGeckoPoolsResponse(j, outMap);
-    } catch {}
-    await sleep(250);
+    } catch (e) {
+      if (diag) diag.push({ u: u.slice(-36), err: e.message });
+    }
+    await sleep(600);
   }
   return outMap;
 }
@@ -388,7 +391,7 @@ async function fetchActivePoolsFromGecko(poolAddrs) {
     const chunk = uniq.slice(i, i + 20).join(',');
     try {
       const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${chunk}`, {
-        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(9000),
       });
       if (!r.ok) continue;
@@ -672,8 +675,9 @@ const server = http.createServer((req, res) => {
   if (req.url === '/selftest') {
     (async () => {
       try {
+        const diag = [];
         const rpcHealth = await rpcCall('getSlot', []);
-        const poolsMap = await discoverPoolsFromGecko();
+        const poolsMap = await discoverPoolsFromGecko(diag);
         const first = [...poolsMap.values()].sort((a, b) => b.vol1h - a.vol1h)[0];
         let rangeOk = false, rpcOk = false, multiOk = false, sample = null;
         if (first) {
@@ -689,7 +693,7 @@ const server = http.createServer((req, res) => {
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: Boolean(poolsMap.size && rangeOk && rpcOk && multiOk), discoveredPools: poolsMap.size, rangeOk, rpcOk, multiOk, rpcSlot: rpcHealth, sample }));
+        res.end(JSON.stringify({ ok: Boolean(poolsMap.size && rangeOk && rpcOk && multiOk), discoveredPools: poolsMap.size, rangeOk, rpcOk, multiOk, rpcSlot: rpcHealth, diag, sample }));
       } catch (e) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: e.message }));
