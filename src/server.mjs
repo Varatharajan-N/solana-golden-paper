@@ -12,6 +12,9 @@ const IGNORED = new Set([
   'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
   'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
   'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So',
+  '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh',
+  '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs',
+  'USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB',
 ]);
 
 const CONFIG = {
@@ -353,97 +356,109 @@ function parseGeckoPoolsResponse(j, outMap) {
 let scanCycleIdx = 0;
 const WSOL = 'So11111111111111111111111111111111111111112';
 const PUMPSWAP_AMM = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
+const oldMintCache = new Set(); // skip known >4h old mints in future PumpSwap scans
 
-async function inspectTokenViaHelius(ca) {
-  const [txsRes, birthRes, supplyRes, assetRes] = await Promise.all([
-    rpcCall('getTransactionsForAddress', [
-      ca,
-      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 100, sortOrder: 'desc', filters: { status: 'succeeded' } },
-    ]),
-    rpcCall('getTransactionsForAddress', [
-      ca,
-      { transactionDetails: 'signatures', limit: 1, sortOrder: 'asc', filters: { status: 'succeeded' } },
-    ]),
-    rpcCall('getTokenSupply', [ca]),
-    rpcCall('getAsset', { id: ca }).catch(() => null),
-  ]);
-
-  const txs = txsRes?.data || [];
-  if (txs.length < 5) return null;
+function extractSwapPoints(txs, ca) {
+  const pts = [];
+  let volSol = 0, buys5 = 0, sells5 = 0, maxPoolWsol = 0;
   const nowSec = Math.floor(Date.now() / 1000);
-  const createdMs = birthRes?.data?.[0]?.blockTime ? birthRes.data[0].blockTime * 1000 : (txs[txs.length - 1]?.blockTime || nowSec) * 1000;
-  const totalSupplyUi = Number(supplyRes?.value?.uiAmount || 0);
-  if (!totalSupplyUi) return null;
-
-  let vol1hSol = 0, buys5 = 0, sells5 = 0;
-  const allPrices = [];
-  const prices5mAgo = [];
-  let maxPoolWsol = 0;
-
   for (const tx of txs) {
     if (!tx || tx.meta?.err || !tx.blockTime) continue;
     const rawKeys = tx?.transaction?.message?.accountKeys || [];
     const fp = typeof rawKeys[0] === 'string' ? rawKeys[0] : rawKeys[0]?.pubkey;
     if (!fp) continue;
-
-    // Extract PumpSwap pool WSOL reserve if present
     for (const b of tx.meta?.postTokenBalances || []) {
       if (b.mint === WSOL && b.owner !== fp) {
         const amt = Number(b.uiTokenAmount?.uiAmount || 0);
         if (amt > maxPoolWsol && amt < 5000) maxPoolWsol = amt;
       }
     }
-
     const preT = (tx.meta?.preTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
     const postT = (tx.meta?.postTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
     const tokDelta = postT - preT;
     if (Math.abs(tokDelta) < 100) continue;
-
     let wPre = 0, wPost = 0;
     for (const b of tx.meta?.preTokenBalances || []) if (b.owner === fp && b.mint === WSOL) wPre += Number(b.uiTokenAmount?.uiAmount || 0);
     for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === WSOL) wPost += Number(b.uiTokenAmount?.uiAmount || 0);
     const nat = ((tx.meta?.postBalances?.[0] || 0) - (tx.meta?.preBalances?.[0] || 0)) / 1e9;
     const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
-    if (solAmt < 0.03 || solAmt > 50) continue;
-
+    if (solAmt < 0.005 || solAmt > 100) continue;
     const pSol = (solAmt / Math.abs(tokDelta)) * 1_000_000;
     if (pSol <= 0 || pSol >= 500) continue;
-
-    const ageSec = nowSec - tx.blockTime;
-    allPrices.push({ t: tx.blockTime, pSol });
-    if (ageSec <= 3600) vol1hSol += solAmt;
-    if (ageSec <= 300) {
+    pts.push({ t: tx.blockTime, pSol });
+    volSol += solAmt;
+    if (nowSec - tx.blockTime <= 300) {
       if (tokDelta > 0) buys5++; else sells5++;
-    } else if (ageSec <= 600) {
-      prices5mAgo.push(pSol);
     }
   }
+  return { pts, volSol, buys5, sells5, maxPoolWsol };
+}
 
-  if (allPrices.length < 5) return null;
-  const newestTs = allPrices[0]?.t || 0;
-  const oldestTs = allPrices[allPrices.length - 1]?.t || 0;
-  const heliusSpanSec = newestTs - oldestTs;
-  const curSlice = allPrices.slice(0, 5).map((x) => x.pSol).sort((a, b) => a - b);
+async function inspectTokenViaHelius(ca) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const [txsRes, birthRes, midRes, supplyRes, assetRes] = await Promise.all([
+    rpcCall('getTransactionsForAddress', [
+      ca,
+      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 80, sortOrder: 'desc', filters: { status: 'succeeded' } },
+    ]),
+    rpcCall('getTransactionsForAddress', [
+      ca,
+      { transactionDetails: 'signatures', limit: 1, sortOrder: 'asc', filters: { status: 'succeeded' } },
+    ]),
+    rpcCall('getTransactionsForAddress', [
+      ca,
+      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 50, sortOrder: 'asc', filters: { blockTime: { gte: nowSec - 5400, lte: nowSec - 300 }, status: 'succeeded' } },
+    ]),
+    rpcCall('getTokenSupply', [ca]),
+    rpcCall('getAsset', { id: ca }).catch(() => null),
+  ]);
+
+  const birthSec = birthRes?.data?.[0]?.blockTime || 0;
+  if (birthSec && (nowSec - birthSec) / 60 > CONFIG.maxAgeMin) {
+    oldMintCache.add(ca);
+    return null; // >4h old, skip fast & remember
+  }
+
+  const recentParsed = extractSwapPoints(txsRes?.data || [], ca);
+  if (recentParsed.pts.length < 4) return null;
+  const midParsed = extractSwapPoints(midRes?.data || [], ca);
+
+  const createdMs = birthSec ? birthSec * 1000 : (recentParsed.pts[recentParsed.pts.length - 1]?.t || nowSec) * 1000;
+  const totalSupplyUi = Number(supplyRes?.value?.uiAmount || 0);
+  if (!totalSupplyUi) return null;
+
+  const curSlice = recentParsed.pts.slice(0, 5).map((x) => x.pSol).sort((a, b) => a - b);
   const curSolPer1M = curSlice[Math.floor(curSlice.length / 2)];
   const priceUsd = (curSolPer1M / 1_000_000) * lastSolUsd;
   const mc = priceUsd * totalSupplyUi;
-  const sortedAll = allPrices.map((x) => x.pSol).sort((a, b) => a - b);
+
+  // Compute true hourly run-rate volume even if 80 recent txs spanned only 15 seconds!
+  const oldestRecent = recentParsed.pts[recentParsed.pts.length - 1]?.t || nowSec;
+  const newestRecent = recentParsed.pts[0]?.t || nowSec;
+  const spanSec = Math.max(10, newestRecent - oldestRecent);
+  const estVol1hUsd = Math.round((recentParsed.volSol * lastSolUsd) * Math.min(180, 3600 / spanSec));
+
+  // Combine mid-window (last 90m) + recent prices for accurate 2h Peak & Low!
+  const combinedPts = [...recentParsed.pts, ...midParsed.pts];
+  const combinedSpan = combinedPts.length ? Math.max(...combinedPts.map((x) => x.t)) - Math.min(...combinedPts.map((x) => x.t)) : 0;
+  const sortedAll = combinedPts.map((x) => x.pSol).sort((a, b) => a - b);
   const lowSol = sortedAll[Math.floor(sortedAll.length * 0.08)];
   const highSol = sortedAll[Math.floor(sortedAll.length * 0.95)];
 
-  // Only cache Helius 2h range if those 100 txs span >= 10 mins; otherwise fetch2hRange tries Gecko OHLCV first!
-  if (heliusSpanSec >= 600) {
+  if (combinedSpan >= 300) {
     ohlcvCache.set(ca, {
       highUsd: Math.max(priceUsd, (highSol / 1_000_000) * lastSolUsd),
       lowUsd: Math.min(priceUsd, (lowSol / 1_000_000) * lastSolUsd),
-      source: 'helius_amm',
+      source: 'helius_amm_2h',
       ts: Date.now(),
     });
   }
 
-  const p5 = prices5mAgo.length ? prices5mAgo.sort((a, b) => a - b)[Math.floor(prices5mAgo.length / 2)] : curSolPer1M;
-  const chg5m = p5 > 0 ? ((curSolPer1M - p5) / p5) * 100 : 0;
+  // Approximate 5m change using oldest point in recent slice vs cur
+  const pRef = recentParsed.pts[recentParsed.pts.length - 1].pSol;
+  const chg5m = pRef > 0 ? ((curSolPer1M - pRef) / pRef) * 100 : 0;
   const symbol = assetRes?.content?.metadata?.symbol || ca.slice(0, 6);
+  const maxPoolWsol = Math.max(recentParsed.maxPoolWsol, midParsed.maxPoolWsol);
   const liq = maxPoolWsol > 0 ? Math.round(maxPoolWsol * 2 * lastSolUsd) : Math.round(mc * 0.15);
 
   return {
@@ -453,27 +468,27 @@ async function inspectTokenViaHelius(ca) {
     priceUsd,
     mc,
     liq,
-    vol1h: Math.round(vol1hSol * lastSolUsd),
-    vol24: Math.round(vol1hSol * lastSolUsd),
-    buys5,
-    sells5,
+    vol1h: estVol1hUsd,
+    vol24: estVol1hUsd,
+    buys5: recentParsed.buys5,
+    sells5: recentParsed.sells5,
     chg5m: Number(chg5m.toFixed(1)),
     createdMs,
   };
 }
 
-async function discoverPoolsFromHelius(maxTokens = 5) {
+async function discoverPoolsFromHelius(maxTokens = 10) {
   const outMap = new Map();
   const r = await rpcCall('getTransactionsForAddress', [
     PUMPSWAP_AMM,
-    { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 80, sortOrder: 'desc', filters: { status: 'succeeded' } },
+    { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 100, sortOrder: 'desc', filters: { status: 'succeeded' } },
   ]);
   const counts = new Map();
   for (const tx of r?.data || []) {
     const seenInTx = new Set();
     for (const b of tx.meta?.postTokenBalances || []) {
       const m = b.mint;
-      if (m && m.length >= 32 && !IGNORED.has(m) && !seenInTx.has(m)) {
+      if (m && m.length >= 32 && !IGNORED.has(m) && !oldMintCache.has(m) && !seenInTx.has(m)) {
         seenInTx.add(m);
         counts.set(m, (counts.get(m) || 0) + 1);
       }
@@ -699,9 +714,15 @@ async function traderLoop() {
 
           state.lastScanCandidates = qualified.length;
           qualified.sort((a, b) => b.vol1h - a.vol1h);
-          if (qualified.length > 0 || scanCycleIdx % 3 === 1) {
+          if (qualified.length > 0 || scanCycleIdx % 2 === 1) {
             const topNames = qualified.slice(0, 4).map((x) => `${x.symbol}(${x.ageMin}m,$${Math.round(x.mc / 1000)}K)`).join(', ');
-            addLog(`Scan: ${poolsMap.size} pools -> ${qualified.length} in MC/Age/Vol zone${topNames ? ' [' + topNames + ']' : ''}`);
+            const youngest = [...poolsMap.values()]
+              .filter((x) => x.createdMs)
+              .sort((a, b) => b.createdMs - a.createdMs)
+              .slice(0, 3)
+              .map((x) => `${x.symbol}(${Math.round((now - x.createdMs) / 60000)}m,$${Math.round(x.mc / 1000)}K,L$${Math.round(x.liq / 1000)}K,V$${Math.round(x.vol1h / 1000)}K,${x.buys5}B/${x.sells5}S)`)
+              .join(' | ');
+            addLog(`Scan: ${poolsMap.size} pools -> ${qualified.length} qualified${topNames ? ' [' + topNames + ']' : ' | Youngest: ' + youngest}`);
           }
 
           for (const cand of qualified.slice(0, 6)) {
