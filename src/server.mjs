@@ -326,63 +326,85 @@ async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
   return c || (geckoStatus ? { highUsd: 0, lowUsd: 0, source: 'none', geckoStatus, ts: Date.now() } : null);
 }
 
-async function discoverCandidates() {
-  const cas = new Set();
+function parseGeckoPoolsResponse(j, outMap) {
+  const tokenMeta = new Map();
+  for (const inc of j?.included || []) {
+    if (inc.type === 'token' && inc.id) {
+      tokenMeta.set(inc.id, inc.attributes || {});
+    }
+  }
+  for (const item of j?.data || []) {
+    const a = item.attributes || {};
+    const baseId = item.relationships?.base_token?.data?.id || '';
+    const ca = baseId.replace('solana_', '');
+    if (!ca || ca.length < 32 || IGNORED.has(ca)) continue;
+    const tMeta = tokenMeta.get(baseId) || {};
+    const poolAddr = a.address;
+    const liq = Number(a.reserve_in_usd || 0);
+    const cur = outMap.get(ca);
+    if (cur && cur.liq >= liq) continue;
+
+    outMap.set(ca, {
+      ca,
+      symbol: tMeta.symbol || a.name?.split('/')[0]?.trim() || ca.slice(0, 6),
+      pairAddress: poolAddr,
+      priceUsd: Number(a.base_token_price_usd || 0),
+      mc: Number(a.fdv_usd || a.market_cap_usd || 0),
+      liq,
+      vol1h: Number(a.volume_usd?.h1 || 0),
+      vol24: Number(a.volume_usd?.h24 || 0),
+      buys5: Number(a.transactions?.m5?.buys || 0),
+      sells5: Number(a.transactions?.m5?.sells || 0),
+      chg5m: Number(a.price_change_percentage?.m5 || 0),
+      createdMs: a.pool_created_at ? new Date(a.pool_created_at).getTime() : 0,
+    });
+  }
+}
+
+async function discoverPoolsFromGecko() {
+  const outMap = new Map();
   const urls = [
-    'https://api.dexscreener.com/token-boosts/latest/v1',
-    'https://api.dexscreener.com/token-profiles/latest/v1',
-    'https://api.dexscreener.com/token-boosts/top/v1',
-    'https://api.dexscreener.com/latest/dex/search?q=pumpswap',
-    'https://api.dexscreener.com/latest/dex/search?q=pump',
-    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
-    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
+    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token',
+    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=2&include=base_token',
+    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&include=base_token',
   ];
   for (const u of urls) {
     try {
-      const r = await fetch(u, { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8000) });
+      const r = await fetch(u, { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(9000) });
       if (!r.ok) continue;
       const j = await r.json();
-      if (u.includes('geckoterminal')) {
-        for (const p of j?.data || []) {
-          const ca = (p?.relationships?.base_token?.data?.id || '').replace('solana_', '');
-          if (ca.length >= 32 && !IGNORED.has(ca)) cas.add(ca);
-        }
-      } else {
-        const rows = Array.isArray(j) ? j : j?.pairs || [];
-        for (const it of rows) {
-          if (it.chainId !== 'solana') continue;
-          const ca = it.tokenAddress || it.baseToken?.address;
-          if (ca && ca.length >= 32 && !IGNORED.has(ca)) cas.add(ca);
-        }
-      }
+      parseGeckoPoolsResponse(j, outMap);
     } catch {}
-    await sleep(100);
+    await sleep(250);
   }
-  return [...cas];
+  return outMap;
 }
 
-async function fetchPairsMap(cas) {
-  const bestByCa = new Map();
-  for (let i = 0; i < cas.length; i += 30) {
-    const chunk = cas.slice(i, i + 30).join(',');
+async function fetchActivePoolsFromGecko(poolAddrs) {
+  const byPool = new Map();
+  if (!poolAddrs.length) return byPool;
+  const uniq = [...new Set(poolAddrs.filter(Boolean))];
+  for (let i = 0; i < uniq.length; i += 20) {
+    const chunk = uniq.slice(i, i + 20).join(',');
     try {
-      const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${chunk}`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(8000),
+      const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${chunk}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(9000),
       });
       if (!r.ok) continue;
       const j = await r.json();
-      for (const p of j?.pairs || []) {
-        if (p.chainId !== 'solana') continue;
-        const ca = p.baseToken?.address;
-        if (!ca || IGNORED.has(ca)) continue;
-        const cur = bestByCa.get(ca);
-        if (!cur || (p.liquidity?.usd || 0) > (cur.liquidity?.usd || 0)) bestByCa.set(ca, p);
+      for (const item of j?.data || []) {
+        const a = item.attributes || {};
+        if (a.address) {
+          byPool.set(a.address, {
+            priceUsd: Number(a.base_token_price_usd || 0),
+            mc: Number(a.fdv_usd || a.market_cap_usd || 0),
+          });
+        }
       }
     } catch {}
-    await sleep(100);
   }
-  return bestByCa;
+  return byPool;
 }
 
 let tradeSeq = 1;
@@ -395,20 +417,20 @@ async function traderLoop() {
       const now = Date.now();
       const ist = getIstParts();
 
-      // 1. Monitor active trades every 15s (always active, even during afternoon pause)
+      // 1. Monitor active trades every 20s via GeckoTerminal batch pools/multi
       if (state.activeTrades.length > 0) {
-        const pairsMap = await fetchPairsMap(state.activeTrades.map((t) => t.ca));
+        const poolsMap = await fetchActivePoolsFromGecko(state.activeTrades.map((t) => t.poolAddress));
         const remaining = [];
         let changed = false;
 
         for (const tr of state.activeTrades) {
-          const p = pairsMap.get(tr.ca);
-          if (!p || !Number(p.priceUsd)) {
+          const p = poolsMap.get(tr.poolAddress);
+          if (!p || !p.priceUsd) {
             remaining.push(tr);
             continue;
           }
-          const curPrice = Number(p.priceUsd);
-          const curMc = Number(p.fdv || p.marketCap || 0);
+          const curPrice = p.priceUsd;
+          const curMc = p.mc || tr.lastMc;
           const mult = curPrice / tr.entryPriceUsd;
           if (mult > tr.highestMult) {
             tr.highestMult = mult;
@@ -490,35 +512,28 @@ async function traderLoop() {
         state.lastScanIST = ist.str;
 
         if (!ist.isAfternoonPause && state.activeTrades.length < CONFIG.maxOpenTrades) {
-          const cas = await discoverCandidates();
-          const pairsMap = await fetchPairsMap(cas);
+          const poolsMap = await discoverPoolsFromGecko();
           const qualified = [];
 
-          for (const [ca, p] of pairsMap.entries()) {
+          for (const [ca, p] of poolsMap.entries()) {
             const lastEntry = state.enteredCas[ca] || 0;
             if (now - lastEntry < CONFIG.cooldownMs) continue;
             if (state.activeTrades.some((t) => t.ca === ca)) continue;
 
-            const mc = Number(p.fdv || p.marketCap || 0);
-            const liq = Number(p.liquidity?.usd || 0);
-            const vol1h = Number(p.volume?.h1 || 0);
-            const buys5 = Number(p.txns?.m5?.buys || 0);
-            const sells5 = Number(p.txns?.m5?.sells || 0);
-            const chg5m = Number(p.priceChange?.m5 || 0);
-            const ageMin = p.pairCreatedAt ? (now - p.pairCreatedAt) / 60000 : 9999;
+            const ageMin = p.createdMs ? (now - p.createdMs) / 60000 : 9999;
 
             if (
               ageMin >= CONFIG.minAgeMin &&
               ageMin <= CONFIG.maxAgeMin &&
-              mc >= CONFIG.minMcUsd &&
-              mc <= CONFIG.maxMcUsd &&
-              liq >= CONFIG.minLiqUsd &&
-              vol1h >= CONFIG.minVol1hUsd &&
-              buys5 >= Math.max(8, sells5 * 1.0) &&
-              chg5m >= -5 &&
-              chg5m <= 30
+              p.mc >= CONFIG.minMcUsd &&
+              p.mc <= CONFIG.maxMcUsd &&
+              p.liq >= CONFIG.minLiqUsd &&
+              p.vol1h >= CONFIG.minVol1hUsd &&
+              p.buys5 >= Math.max(8, p.sells5 * 1.0) &&
+              p.chg5m >= -5 &&
+              p.chg5m <= 30
             ) {
-              qualified.push({ ca, p, mc, liq, vol1h, buys5, sells5, chg5m, ageMin: Math.round(ageMin) });
+              qualified.push({ ...p, ageMin: Math.round(ageMin) });
             }
           }
 
@@ -527,10 +542,10 @@ async function traderLoop() {
 
           for (const cand of qualified.slice(0, 6)) {
             if (state.activeTrades.length >= CONFIG.maxOpenTrades) break;
-            const priceUsd = Number(cand.p.priceUsd || 0);
+            const priceUsd = cand.priceUsd;
             if (!priceUsd) continue;
 
-            const rng = await fetch2hRange(cand.ca, cand.p.pairAddress, priceUsd);
+            const rng = await fetch2hRange(cand.ca, cand.pairAddress, priceUsd);
             if (!rng || !rng.highUsd || !rng.lowUsd) continue;
             const dipPct = ((priceUsd - rng.highUsd) / rng.highUsd) * 100;
             const multFromLow = priceUsd / rng.lowUsd;
@@ -538,14 +553,14 @@ async function traderLoop() {
             // Rule 1 (Shallow Dip -20..-35%) & Rule 4 (<2.5x from low)
             if (dipPct > CONFIG.dipMaxPct || dipPct < CONFIG.dipMinPct) continue;
             if (multFromLow > CONFIG.maxMultFromLow) {
-              addLog(`[SKIP >2.5x] ${cand.p.baseToken?.symbol}: ${multFromLow.toFixed(1)}x from 2h low`);
+              addLog(`[SKIP >2.5x] ${cand.symbol}: ${multFromLow.toFixed(1)}x from 2h low`);
               continue;
             }
 
             // Rule 2 (Mint/Freeze + Top-10 <= 20%)
             const safe = await checkSafetyCached(cand.ca);
             if (!safe.ok) {
-              addLog(`[SKIP SAFETY] ${cand.p.baseToken?.symbol}: ${safe.reason}`);
+              addLog(`[SKIP SAFETY] ${cand.symbol}: ${safe.reason}`);
               continue;
             }
 
@@ -553,7 +568,8 @@ async function traderLoop() {
             const tr = {
               id,
               ca: cand.ca,
-              symbol: cand.p.baseToken?.symbol || cand.ca.slice(0, 6),
+              poolAddress: cand.pairAddress,
+              symbol: cand.symbol,
               ageAtEntryMin: cand.ageMin,
               entryTimeIST: ist.str,
               entryMs: now,
@@ -575,7 +591,7 @@ async function traderLoop() {
             };
             state.activeTrades.push(tr);
             state.enteredCas[cand.ca] = now;
-            addLog(`[ENTER] ${id} ${tr.symbol} (${tr.ageAtEntryMin}m) @ ${fmtUsd(tr.entryMc)} | Dip:${tr.dipPctAtEntry}% | Top10:${tr.top10Pct}% | ${tr.multFromLow}x low`);
+            addLog(`[ENTER] ${id} ${tr.symbol} (${tr.ageAtEntryMin}m) @ ${fmtUsd(tr.entryMc)} | Dip:${tr.dipPctAtEntry}% | Top10:${tr.top10Pct}% | ${tr.multFromLow}x low (${rng.source})`);
             await saveState(true);
             await sendTelegram(`🔵 <b>GOLDEN PAPER BUY: ${tr.symbol} (${id})</b>\nCA: <code>${tr.ca}</code>\nMC: ${fmtUsd(tr.entryMc)} | Age: ${tr.ageAtEntryMin}m | Dip: ${tr.dipPctAtEntry}%\nTop10: ${tr.top10Pct}% | Liq: ${fmtUsd(tr.liqUsd)}\nSL: ${fmtUsd(tr.entryMc * CONFIG.slMult)} | TP1: ${fmtUsd(tr.entryMc * CONFIG.tp1Mult)}`);
           }
@@ -656,38 +672,24 @@ const server = http.createServer((req, res) => {
   if (req.url === '/selftest') {
     (async () => {
       try {
-        const urlDiagnostics = [];
-        const testUrls = [
-          'https://api.dexscreener.com/token-boosts/latest/v1',
-          'https://api.dexscreener.com/latest/dex/search?q=pumpswap',
-          'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
-        ];
-        for (const u of testUrls) {
-          try {
-            const r = await fetch(u, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
-            const txt = await r.text();
-            urlDiagnostics.push({ u: u.slice(8, 52), status: r.status, len: txt.length, head: txt.slice(0, 80) });
-          } catch (e) {
-            urlDiagnostics.push({ u: u.slice(8, 52), err: `${e.name}: ${e.message}` });
-          }
-        }
         const rpcHealth = await rpcCall('getSlot', []);
-        const cas = await discoverCandidates();
-        const pairsMap = await fetchPairsMap(cas.slice(0, 30));
-        const first = [...pairsMap.entries()].sort((a, b) => Number(b[1].volume?.h1 || 0) - Number(a[1].volume?.h1 || 0))[0];
-        let rangeOk = false, rpcOk = false, sample = null;
+        const poolsMap = await discoverPoolsFromGecko();
+        const first = [...poolsMap.values()].sort((a, b) => b.vol1h - a.vol1h)[0];
+        let rangeOk = false, rpcOk = false, multiOk = false, sample = null;
         if (first) {
-          const [ca, p] = first;
-          const curP = Number(p.priceUsd || 0);
-          const rng = await fetch2hRange(ca, p.pairAddress, curP);
-          const safe = await checkSafetyCached(ca);
+          const [rng, safe, multi] = await Promise.all([
+            fetch2hRange(first.ca, first.pairAddress, first.priceUsd),
+            checkSafetyCached(first.ca),
+            fetchActivePoolsFromGecko([first.pairAddress]),
+          ]);
           rangeOk = Boolean(rng && rng.highUsd > 0 && rng.lowUsd > 0);
           rpcOk = safe.top10Pct !== null;
-          sample = { symbol: p.baseToken?.symbol, mc: Math.round(Number(p.fdv || p.marketCap || 0)), rangeOk, rangeSource: rng?.source || 'none', geckoStatus: rng?.geckoStatus || 0, top10Pct: safe.top10Pct };
+          multiOk = multi.has(first.pairAddress);
+          sample = { symbol: first.symbol, mc: Math.round(first.mc), liq: Math.round(first.liq), rangeOk, rangeSource: rng?.source || 'none', top10Pct: safe.top10Pct, multiOk };
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: Boolean(cas.length && pairsMap.size && rangeOk && rpcOk), discovered: cas.length, dexPairs: pairsMap.size, rangeOk, rpcOk, rpcSlot: rpcHealth, urlDiagnostics, sample }));
+        res.end(JSON.stringify({ ok: Boolean(poolsMap.size && rangeOk && rpcOk && multiOk), discoveredPools: poolsMap.size, rangeOk, rpcOk, multiOk, rpcSlot: rpcHealth, sample }));
       } catch (e) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: e.message }));
