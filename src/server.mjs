@@ -234,18 +234,20 @@ async function checkSafetyCached(ca) {
   }
 }
 
-async function fetch2hRange(ca, pairAddr) {
+async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
   const c = ohlcvCache.get(ca);
   if (c && Date.now() - c.ts < 120_000) return c;
+  let geckoStatus = 0;
   try {
     let pool = pairAddr;
-    await sleep(400);
+    await sleep(300);
     let r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
       headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
       signal: AbortSignal.timeout(8000),
     });
+    geckoStatus = r.status;
     if (!r.ok) {
-      await sleep(400);
+      await sleep(300);
       const pr = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
         headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
         signal: AbortSignal.timeout(8000),
@@ -254,39 +256,86 @@ async function fetch2hRange(ca, pairAddr) {
         const pj = await pr.json();
         pool = pj?.data?.[0]?.attributes?.address || null;
         if (pool) {
-          await sleep(400);
+          await sleep(300);
           r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
             headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
             signal: AbortSignal.timeout(8000),
           });
+          geckoStatus = r.status;
         }
       }
     }
-    if (!r.ok) return c || null;
-    const j = await r.json();
-    const list = j?.data?.attributes?.ohlcv_list || [];
-    if (!list.length) return c || null;
-    const highUsd = Math.max(...list.map((x) => Number(x[2] || 0)));
-    const lowUsd = Math.min(...list.filter((x) => Number(x[3]) > 0).map((x) => Number(x[3])));
-    if (highUsd > 0 && lowUsd > 0) {
-      const res = { highUsd, lowUsd, ts: Date.now() };
-      ohlcvCache.set(ca, res);
-      return res;
+    if (r.ok) {
+      const j = await r.json();
+      const list = j?.data?.attributes?.ohlcv_list || [];
+      if (list.length) {
+        const highUsd = Math.max(...list.map((x) => Number(x[2] || 0)));
+        const lowUsd = Math.min(...list.filter((x) => Number(x[3]) > 0).map((x) => Number(x[3])));
+        if (highUsd > 0 && lowUsd > 0) {
+          const res = { highUsd, lowUsd, source: 'gecko', geckoStatus, ts: Date.now() };
+          ohlcvCache.set(ca, res);
+          return res;
+        }
+      }
     }
   } catch {}
-  return c || null;
+
+  // Fallback Tier 2: Compute recent price range directly from Helius RPC swaps (immune to GeckoTerminal shared-IP 429/403!)
+  try {
+    const txsRes = await rpcCall('getTransactionsForAddress', [
+      ca,
+      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 100, sortOrder: 'desc', filters: { status: 'succeeded' } },
+    ]);
+    const txs = txsRes?.data || [];
+    const prices = [];
+    for (const tx of txs) {
+      if (!tx || tx.meta?.err) continue;
+      const rawKeys = tx?.transaction?.message?.accountKeys || [];
+      const fp = typeof rawKeys[0] === 'string' ? rawKeys[0] : rawKeys[0]?.pubkey;
+      if (!fp) continue;
+      const preT = (tx.meta?.preTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
+      const postT = (tx.meta?.postTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
+      const tokDelta = Math.abs(postT - preT);
+      if (tokDelta < 100) continue;
+      let wPre = 0, wPost = 0;
+      for (const b of tx.meta?.preTokenBalances || []) if (b.owner === fp && b.mint === 'So11111111111111111111111111111111111111112') wPre += Number(b.uiTokenAmount?.uiAmount || 0);
+      for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === 'So11111111111111111111111111111111111111112') wPost += Number(b.uiTokenAmount?.uiAmount || 0);
+      const nat = ((tx.meta?.postBalances?.[0] || 0) - (tx.meta?.preBalances?.[0] || 0)) / 1e9;
+      const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
+      if (solAmt >= 0.05 && solAmt <= 50) {
+        const pSol = (solAmt / tokDelta) * 1_000_000;
+        if (pSol > 0 && pSol < 500) prices.push(pSol);
+      }
+    }
+    if (prices.length >= 5 && curPriceUsd > 0) {
+      prices.sort((a, b) => a - b);
+      // Trim extreme 1-tx outliers (10th to 95th percentile) and scale to current USD price
+      const lowSol = prices[Math.floor(prices.length * 0.1)];
+      const highSol = prices[Math.floor(prices.length * 0.95)];
+      const curSol = prices[Math.floor(prices.length / 2)];
+      if (curSol > 0 && lowSol > 0 && highSol > 0) {
+        const highUsd = curPriceUsd * (highSol / curSol);
+        const lowUsd = curPriceUsd * (lowSol / curSol);
+        const res = { highUsd: Math.max(highUsd, curPriceUsd), lowUsd: Math.min(lowUsd, curPriceUsd), source: 'helius_swaps', geckoStatus, ts: Date.now() };
+        ohlcvCache.set(ca, res);
+        return res;
+      }
+    }
+  } catch {}
+
+  return c || (geckoStatus ? { highUsd: 0, lowUsd: 0, source: 'none', geckoStatus, ts: Date.now() } : null);
 }
 
 async function discoverCandidates() {
   const cas = new Set();
   const urls = [
-    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
-    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=2',
-    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
-    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2',
     'https://api.dexscreener.com/token-boosts/latest/v1',
     'https://api.dexscreener.com/token-profiles/latest/v1',
     'https://api.dexscreener.com/token-boosts/top/v1',
+    'https://api.dexscreener.com/latest/dex/search?q=pumpswap',
+    'https://api.dexscreener.com/latest/dex/search?q=pump',
+    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
+    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
   ];
   for (const u of urls) {
     try {
@@ -299,12 +348,15 @@ async function discoverCandidates() {
           if (ca.length >= 32 && !IGNORED.has(ca)) cas.add(ca);
         }
       } else {
-        for (const it of j || []) {
-          if (it.chainId === 'solana' && it.tokenAddress && !IGNORED.has(it.tokenAddress)) cas.add(it.tokenAddress);
+        const rows = Array.isArray(j) ? j : j?.pairs || [];
+        for (const it of rows) {
+          if (it.chainId !== 'solana') continue;
+          const ca = it.tokenAddress || it.baseToken?.address;
+          if (ca && ca.length >= 32 && !IGNORED.has(ca)) cas.add(ca);
         }
       }
     } catch {}
-    await sleep(120);
+    await sleep(100);
   }
   return [...cas];
 }
@@ -478,8 +530,8 @@ async function traderLoop() {
             const priceUsd = Number(cand.p.priceUsd || 0);
             if (!priceUsd) continue;
 
-            const rng = await fetch2hRange(cand.ca, cand.p.pairAddress);
-            if (!rng) continue;
+            const rng = await fetch2hRange(cand.ca, cand.p.pairAddress, priceUsd);
+            if (!rng || !rng.highUsd || !rng.lowUsd) continue;
             const dipPct = ((priceUsd - rng.highUsd) / rng.highUsd) * 100;
             const multFromLow = priceUsd / rng.lowUsd;
 
@@ -606,19 +658,20 @@ const server = http.createServer((req, res) => {
       try {
         const cas = await discoverCandidates();
         const pairsMap = await fetchPairsMap(cas.slice(0, 30));
-        const first = [...pairsMap.entries()][0];
-        let geckoOk = false, rpcOk = false, sample = null;
+        const first = [...pairsMap.entries()].sort((a, b) => Number(b[1].volume?.h1 || 0) - Number(a[1].volume?.h1 || 0))[0];
+        let rangeOk = false, rpcOk = false, sample = null;
         if (first) {
           const [ca, p] = first;
-          const rng = await fetch2hRange(ca, p.pairAddress);
+          const curP = Number(p.priceUsd || 0);
+          const rng = await fetch2hRange(ca, p.pairAddress, curP);
           const safe = await checkSafetyCached(ca);
-          geckoOk = Boolean(rng && rng.highUsd > 0);
+          rangeOk = Boolean(rng && rng.highUsd > 0 && rng.lowUsd > 0);
           rpcOk = safe.top10Pct !== null;
-          sample = { symbol: p.baseToken?.symbol, mc: Math.round(Number(p.fdv || p.marketCap || 0)), geckoOk, top10Pct: safe.top10Pct };
+          sample = { symbol: p.baseToken?.symbol, mc: Math.round(Number(p.fdv || p.marketCap || 0)), rangeOk, rangeSource: rng?.source || 'none', geckoStatus: rng?.geckoStatus || 0, top10Pct: safe.top10Pct };
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: Boolean(cas.length && pairsMap.size && geckoOk && rpcOk), discovered: cas.length, dexPairs: pairsMap.size, geckoOk, rpcOk, stateBackupConfigured: Boolean(process.env.STATE_REPO && process.env.STATE_TOKEN), sample }));
+        res.end(JSON.stringify({ ok: Boolean(cas.length && pairsMap.size && rangeOk && rpcOk), discovered: cas.length, dexPairs: pairsMap.size, rangeOk, rpcOk, stateBackupConfigured: Boolean(process.env.STATE_REPO && process.env.STATE_TOKEN), sample }));
       } catch (e) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: e.message }));
