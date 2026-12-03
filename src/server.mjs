@@ -829,7 +829,8 @@ const server = http.createServer((req, res) => {
         const diag = [];
         const rpcHealth = await rpcCall('getSlot', []);
         const poolsMap = await discoverPoolsFromGecko(diag);
-        const first = [...poolsMap.values()].sort((a, b) => b.vol1h - a.vol1h)[0];
+        const poolsList = [...poolsMap.values()].sort((a, b) => b.vol1h - a.vol1h);
+        const first = poolsList.find((x) => x.mc >= 50000 && x.mc <= 600000) || poolsList[0];
         let rangeOk = false, rpcOk = false, multiOk = false, sample = null;
         if (first) {
           const rng = await fetch2hRange(first.ca, first.pairAddress, first.priceUsd);
@@ -837,9 +838,9 @@ const server = http.createServer((req, res) => {
           await sleep(400);
           const multi = await fetchActivePoolsFromGecko([first.pairAddress], [{ ca: first.ca, poolAddress: first.pairAddress, entryPriceUsd: first.priceUsd, entryMc: first.mc }]);
           rangeOk = Boolean(rng && rng.highUsd > 0 && rng.lowUsd > 0);
-          rpcOk = safe.top10Pct !== null;
+          rpcOk = Boolean(safe.top10Pct !== null || safe.reason === 'Mint/Freeze not revoked');
           multiOk = multi.has(first.pairAddress);
-          sample = { symbol: first.symbol, mc: Math.round(first.mc), liq: Math.round(first.liq), rangeOk, rangeSource: rng?.source || 'none', top10Pct: safe.top10Pct, multiOk };
+          sample = { symbol: first.symbol, mc: Math.round(first.mc), liq: Math.round(first.liq), rangeOk, rangeSource: rng?.source || 'none', safetyReason: safe.reason, top10Pct: safe.top10Pct, multiOk };
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
