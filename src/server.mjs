@@ -18,8 +18,8 @@ const CONFIG = {
   tradeSizeSol: 0.50,
   initialBankrollSol: 10.0,
   maxOpenTrades: 5,
-  scanIntervalMs: 60_000,
-  pricePollMs: 20_000,
+  scanIntervalMs: 120_000,    // Scan every 2 mins (fits Helius 1M/mo free tier cleanly!)
+  pricePollMs: 25_000,
   minAgeMin: 8,
   maxAgeMin: 120,
   minMcUsd: 60_000,
@@ -351,27 +351,165 @@ function parseGeckoPoolsResponse(j, outMap) {
 }
 
 let scanCycleIdx = 0;
+const WSOL = 'So11111111111111111111111111111111111111112';
+const PUMPSWAP_AMM = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
+
+async function inspectTokenViaHelius(ca) {
+  const [txsRes, birthRes, supplyRes, assetRes] = await Promise.all([
+    rpcCall('getTransactionsForAddress', [
+      ca,
+      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 100, sortOrder: 'desc', filters: { status: 'succeeded' } },
+    ]),
+    rpcCall('getTransactionsForAddress', [
+      ca,
+      { transactionDetails: 'signatures', limit: 1, sortOrder: 'asc', filters: { status: 'succeeded' } },
+    ]),
+    rpcCall('getTokenSupply', [ca]),
+    rpcCall('getAsset', { id: ca }).catch(() => null),
+  ]);
+
+  const txs = txsRes?.data || [];
+  if (txs.length < 5) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const createdMs = birthRes?.data?.[0]?.blockTime ? birthRes.data[0].blockTime * 1000 : (txs[txs.length - 1]?.blockTime || nowSec) * 1000;
+  const totalSupplyUi = Number(supplyRes?.value?.uiAmount || 0);
+  if (!totalSupplyUi) return null;
+
+  let vol1hSol = 0, buys5 = 0, sells5 = 0;
+  const allPrices = [];
+  const prices5mAgo = [];
+  let maxPoolWsol = 0;
+
+  for (const tx of txs) {
+    if (!tx || tx.meta?.err || !tx.blockTime) continue;
+    const rawKeys = tx?.transaction?.message?.accountKeys || [];
+    const fp = typeof rawKeys[0] === 'string' ? rawKeys[0] : rawKeys[0]?.pubkey;
+    if (!fp) continue;
+
+    // Extract PumpSwap pool WSOL reserve if present
+    for (const b of tx.meta?.postTokenBalances || []) {
+      if (b.mint === WSOL && b.owner !== fp) {
+        const amt = Number(b.uiTokenAmount?.uiAmount || 0);
+        if (amt > maxPoolWsol && amt < 5000) maxPoolWsol = amt;
+      }
+    }
+
+    const preT = (tx.meta?.preTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
+    const postT = (tx.meta?.postTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
+    const tokDelta = postT - preT;
+    if (Math.abs(tokDelta) < 100) continue;
+
+    let wPre = 0, wPost = 0;
+    for (const b of tx.meta?.preTokenBalances || []) if (b.owner === fp && b.mint === WSOL) wPre += Number(b.uiTokenAmount?.uiAmount || 0);
+    for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === WSOL) wPost += Number(b.uiTokenAmount?.uiAmount || 0);
+    const nat = ((tx.meta?.postBalances?.[0] || 0) - (tx.meta?.preBalances?.[0] || 0)) / 1e9;
+    const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
+    if (solAmt < 0.03 || solAmt > 50) continue;
+
+    const pSol = (solAmt / Math.abs(tokDelta)) * 1_000_000;
+    if (pSol <= 0 || pSol >= 500) continue;
+
+    const ageSec = nowSec - tx.blockTime;
+    allPrices.push({ t: tx.blockTime, pSol });
+    if (ageSec <= 3600) vol1hSol += solAmt;
+    if (ageSec <= 300) {
+      if (tokDelta > 0) buys5++; else sells5++;
+    } else if (ageSec <= 600) {
+      prices5mAgo.push(pSol);
+    }
+  }
+
+  if (allPrices.length < 5) return null;
+  const curSlice = allPrices.slice(0, 5).map((x) => x.pSol).sort((a, b) => a - b);
+  const curSolPer1M = curSlice[Math.floor(curSlice.length / 2)];
+  const priceUsd = (curSolPer1M / 1_000_000) * lastSolUsd;
+  const mc = priceUsd * totalSupplyUi;
+  const sortedAll = allPrices.map((x) => x.pSol).sort((a, b) => a - b);
+  const lowSol = sortedAll[Math.floor(sortedAll.length * 0.08)];
+  const highSol = sortedAll[Math.floor(sortedAll.length * 0.95)];
+
+  // Cache 2h range immediately so no second RPC fetch needed!
+  ohlcvCache.set(ca, {
+    highUsd: Math.max(priceUsd, (highSol / 1_000_000) * lastSolUsd),
+    lowUsd: Math.min(priceUsd, (lowSol / 1_000_000) * lastSolUsd),
+    source: 'helius_amm',
+    ts: Date.now(),
+  });
+
+  const p5 = prices5mAgo.length ? prices5mAgo.sort((a, b) => a - b)[Math.floor(prices5mAgo.length / 2)] : curSolPer1M;
+  const chg5m = p5 > 0 ? ((curSolPer1M - p5) / p5) * 100 : 0;
+  const symbol = assetRes?.content?.metadata?.symbol || ca.slice(0, 6);
+  const liq = maxPoolWsol > 0 ? Math.round(maxPoolWsol * 2 * lastSolUsd) : Math.round(mc * 0.15);
+
+  return {
+    ca,
+    symbol,
+    pairAddress: ca,
+    priceUsd,
+    mc,
+    liq,
+    vol1h: Math.round(vol1hSol * lastSolUsd),
+    vol24: Math.round(vol1hSol * lastSolUsd),
+    buys5,
+    sells5,
+    chg5m: Number(chg5m.toFixed(1)),
+    createdMs,
+  };
+}
+
+async function discoverPoolsFromHelius(maxTokens = 5) {
+  const outMap = new Map();
+  const r = await rpcCall('getTransactionsForAddress', [
+    PUMPSWAP_AMM,
+    { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 80, sortOrder: 'desc', filters: { status: 'succeeded' } },
+  ]);
+  const counts = new Map();
+  for (const tx of r?.data || []) {
+    const seenInTx = new Set();
+    for (const b of tx.meta?.postTokenBalances || []) {
+      const m = b.mint;
+      if (m && m.length >= 32 && !IGNORED.has(m) && !seenInTx.has(m)) {
+        seenInTx.add(m);
+        counts.set(m, (counts.get(m) || 0) + 1);
+      }
+    }
+  }
+  const topMints = [...counts.entries()]
+    .filter(([, cnt]) => cnt >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, maxTokens)
+    .map(([m]) => m);
+
+  for (const ca of topMints) {
+    const info = await inspectTokenViaHelius(ca);
+    if (info) outMap.set(ca, info);
+  }
+  return outMap;
+}
+
 async function discoverPoolsFromGecko(diag = null) {
   const outMap = new Map();
-  // Alternate 1 single Gecko page per scan (prevents shared-IP 429 burst!)
   const urls = [
     'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&include=base_token',
     'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token',
   ];
   const primary = urls[scanCycleIdx % urls.length];
   scanCycleIdx++;
-  for (const u of [primary, urls.find((x) => x !== primary)]) {
-    try {
-      const r = await fetch(u, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(9000) });
-      if (diag) diag.push({ u: u.slice(-36), status: r.status });
-      if (r.ok) {
-        parseGeckoPoolsResponse(await r.json(), outMap);
-        if (!diag) break; // In live loop, 1 successful page per 60s keeps rate super low!
-      }
-    } catch (e) {
-      if (diag) diag.push({ u: u.slice(-36), err: e.message });
+  try {
+    const r = await fetch(primary, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(7000) });
+    if (diag) diag.push({ u: primary.slice(-36), status: r.status });
+    if (r.ok) {
+      parseGeckoPoolsResponse(await r.json(), outMap);
     }
-    await sleep(800);
+  } catch (e) {
+    if (diag) diag.push({ u: primary.slice(-36), err: e.message });
+  }
+
+  // Automatic Helius AMM Fallback if GeckoTerminal shared-IP 429s!
+  if (outMap.size === 0) {
+    const heliusMap = await discoverPoolsFromHelius(diag ? 3 : 5);
+    for (const [k, v] of heliusMap.entries()) outMap.set(k, v);
+    if (diag) diag.push({ u: 'helius_pumpswap_amm_fallback', status: 200, pools: heliusMap.size });
   }
   return outMap;
 }
