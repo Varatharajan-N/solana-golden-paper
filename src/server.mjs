@@ -46,7 +46,7 @@ function getRpcUrls() {
   if (process.env.SOLANA_FALLBACK_RPCS) {
     for (const u of process.env.SOLANA_FALLBACK_RPCS.split(',')) if (u.trim()) urls.push(u.trim());
   }
-  if (!urls.length) urls.push('https://api.mainnet-beta.solana.com');
+  if (!urls.includes('https://api.mainnet-beta.solana.com')) urls.push('https://api.mainnet-beta.solana.com');
   return [...new Set(urls)];
 }
 
@@ -238,11 +238,30 @@ async function fetch2hRange(ca, pairAddr) {
   const c = ohlcvCache.get(ca);
   if (c && Date.now() - c.ts < 120_000) return c;
   try {
+    let pool = pairAddr;
     await sleep(400);
-    const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pairAddr}/ohlcv/minute?aggregate=1&limit=120`, {
+    let r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
       headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
       signal: AbortSignal.timeout(8000),
     });
+    if (!r.ok) {
+      await sleep(400);
+      const pr = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (pr.ok) {
+        const pj = await pr.json();
+        pool = pj?.data?.[0]?.attributes?.address || null;
+        if (pool) {
+          await sleep(400);
+          r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
+            headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(8000),
+          });
+        }
+      }
+    }
     if (!r.ok) return c || null;
     const j = await r.json();
     const list = j?.data?.attributes?.ohlcv_list || [];
@@ -580,6 +599,31 @@ const server = http.createServer((req, res) => {
   if (req.url === '/ledger') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(state, null, 2));
+    return;
+  }
+  if (req.url === '/selftest') {
+    (async () => {
+      try {
+        const cas = await discoverCandidates();
+        const pairsMap = await fetchPairsMap(cas.slice(0, 30));
+        const first = [...pairsMap.entries()][0];
+        let geckoOk = false, rpcOk = false, sample = null;
+        if (first) {
+          const [ca, p] = first;
+          const rng = await fetch2hRange(ca, p.pairAddress);
+          const safe = await checkSafetyCached(ca);
+          geckoOk = Boolean(rng && rng.highUsd > 0);
+          rpcOk = safe.top10Pct !== null;
+          sample = { symbol: p.baseToken?.symbol, mc: Math.round(Number(p.fdv || p.marketCap || 0)), geckoOk, top10Pct: safe.top10Pct };
+        }
+        await saveState(true);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: Boolean(cas.length && pairsMap.size && geckoOk && rpcOk), discovered: cas.length, dexPairs: pairsMap.size, geckoOk, rpcOk, stateBackupConfigured: Boolean(process.env.STATE_REPO && process.env.STATE_TOKEN), sample }));
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    })();
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
