@@ -18,8 +18,8 @@ const CONFIG = {
   tradeSizeSol: 0.50,
   initialBankrollSol: 10.0,
   maxOpenTrades: 5,
-  scanIntervalMs: 45_000,
-  pricePollMs: 15_000,
+  scanIntervalMs: 60_000,
+  pricePollMs: 20_000,
   minAgeMin: 8,
   maxAgeMin: 120,
   minMcUsd: 60_000,
@@ -234,57 +234,13 @@ async function checkSafetyCached(ca) {
   }
 }
 
-async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
-  const c = ohlcvCache.get(ca);
-  if (c && Date.now() - c.ts < 120_000) return c;
-  let geckoStatus = 0;
-  try {
-    let pool = pairAddr;
-    await sleep(300);
-    let r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    });
-    geckoStatus = r.status;
-    if (!r.ok) {
-      await sleep(300);
-      const pr = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (pr.ok) {
-        const pj = await pr.json();
-        pool = pj?.data?.[0]?.attributes?.address || null;
-        if (pool) {
-          await sleep(300);
-          r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=120`, {
-            headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(8000),
-          });
-          geckoStatus = r.status;
-        }
-      }
-    }
-    if (r.ok) {
-      const j = await r.json();
-      const list = j?.data?.attributes?.ohlcv_list || [];
-      if (list.length) {
-        const highUsd = Math.max(...list.map((x) => Number(x[2] || 0)));
-        const lowUsd = Math.min(...list.filter((x) => Number(x[3]) > 0).map((x) => Number(x[3])));
-        if (highUsd > 0 && lowUsd > 0) {
-          const res = { highUsd, lowUsd, source: 'gecko', geckoStatus, ts: Date.now() };
-          ohlcvCache.set(ca, res);
-          return res;
-        }
-      }
-    }
-  } catch {}
+let lastSolUsd = 72.0;
 
-  // Fallback Tier 2: Compute recent price range directly from Helius RPC swaps (immune to GeckoTerminal shared-IP 429/403!)
+async function getHeliusSwapPrices(ca, limit = 100) {
   try {
     const txsRes = await rpcCall('getTransactionsForAddress', [
       ca,
-      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 100, sortOrder: 'desc', filters: { status: 'succeeded' } },
+      { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit, sortOrder: 'desc', filters: { status: 'succeeded' } },
     ]);
     const txs = txsRes?.data || [];
     const prices = [];
@@ -302,39 +258,72 @@ async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
       for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === 'So11111111111111111111111111111111111111112') wPost += Number(b.uiTokenAmount?.uiAmount || 0);
       const nat = ((tx.meta?.postBalances?.[0] || 0) - (tx.meta?.preBalances?.[0] || 0)) / 1e9;
       const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
-      if (solAmt >= 0.05 && solAmt <= 50) {
+      if (solAmt >= 0.03 && solAmt <= 50) {
         const pSol = (solAmt / tokDelta) * 1_000_000;
         if (pSol > 0 && pSol < 500) prices.push(pSol);
       }
     }
-    if (prices.length >= 5 && curPriceUsd > 0) {
-      prices.sort((a, b) => a - b);
-      // Trim extreme 1-tx outliers (10th to 95th percentile) and scale to current USD price
-      const lowSol = prices[Math.floor(prices.length * 0.1)];
-      const highSol = prices[Math.floor(prices.length * 0.95)];
-      const curSol = prices[Math.floor(prices.length / 2)];
-      if (curSol > 0 && lowSol > 0 && highSol > 0) {
-        const highUsd = curPriceUsd * (highSol / curSol);
-        const lowUsd = curPriceUsd * (lowSol / curSol);
-        const res = { highUsd: Math.max(highUsd, curPriceUsd), lowUsd: Math.min(lowUsd, curPriceUsd), source: 'helius_swaps', geckoStatus, ts: Date.now() };
-        ohlcvCache.set(ca, res);
-        return res;
+    return prices; // newest first!
+  } catch {
+    return [];
+  }
+}
+
+async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
+  const c = ohlcvCache.get(ca);
+  if (c && Date.now() - c.ts < 120_000) return c;
+
+  // Tier 1: Helius RPC swaps FIRST (private API key -> zero shared-IP 429s!)
+  const prices = await getHeliusSwapPrices(ca, 100);
+  if (prices.length >= 5 && curPriceUsd > 0) {
+    const latestSlice = prices.slice(0, 5).sort((a, b) => a - b);
+    const curSol = latestSlice[Math.floor(latestSlice.length / 2)];
+    const sorted = [...prices].sort((a, b) => a - b);
+    const lowSol = sorted[Math.floor(sorted.length * 0.08)];
+    const highSol = sorted[Math.floor(sorted.length * 0.95)];
+    if (curSol > 0 && lowSol > 0 && highSol > 0) {
+      const highUsd = Math.max(curPriceUsd, curPriceUsd * (highSol / curSol));
+      const lowUsd = Math.min(curPriceUsd, curPriceUsd * (lowSol / curSol));
+      const res = { highUsd, lowUsd, source: 'helius_swaps', ts: Date.now() };
+      ohlcvCache.set(ca, res);
+      return res;
+    }
+  }
+
+  // Tier 2: GeckoTerminal 1m OHLCV if Helius had <5 swaps
+  try {
+    await sleep(400);
+    const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pairAddr}/ohlcv/minute?aggregate=1&limit=120`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (r.ok) {
+      const j = await r.json();
+      const list = j?.data?.attributes?.ohlcv_list || [];
+      if (list.length) {
+        const highUsd = Math.max(...list.map((x) => Number(x[2] || 0)));
+        const lowUsd = Math.min(...list.filter((x) => Number(x[3]) > 0).map((x) => Number(x[3])));
+        if (highUsd > 0 && lowUsd > 0) {
+          const res = { highUsd, lowUsd, source: 'gecko', ts: Date.now() };
+          ohlcvCache.set(ca, res);
+          return res;
+        }
       }
     }
   } catch {}
-
-  return c || (geckoStatus ? { highUsd: 0, lowUsd: 0, source: 'none', geckoStatus, ts: Date.now() } : null);
+  return c || null;
 }
 
 function parseGeckoPoolsResponse(j, outMap) {
   const tokenMeta = new Map();
   for (const inc of j?.included || []) {
-    if (inc.type === 'token' && inc.id) {
-      tokenMeta.set(inc.id, inc.attributes || {});
-    }
+    if (inc.type === 'token' && inc.id) tokenMeta.set(inc.id, inc.attributes || {});
   }
   for (const item of j?.data || []) {
     const a = item.attributes || {};
+    if (Number(a.quote_token_price_usd) > 10 && Number(a.quote_token_price_usd) < 500) {
+      lastSolUsd = Number(a.quote_token_price_usd);
+    }
     const baseId = item.relationships?.base_token?.data?.id || '';
     const ca = baseId.replace('solana_', '');
     if (!ca || ca.length < 32 || IGNORED.has(ca)) continue;
@@ -361,24 +350,28 @@ function parseGeckoPoolsResponse(j, outMap) {
   }
 }
 
+let scanCycleIdx = 0;
 async function discoverPoolsFromGecko(diag = null) {
   const outMap = new Map();
+  // Alternate 1 single Gecko page per scan (prevents shared-IP 429 burst!)
   const urls = [
-    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token',
-    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=2&include=base_token',
     'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&include=base_token',
+    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token',
   ];
-  for (const u of urls) {
+  const primary = urls[scanCycleIdx % urls.length];
+  scanCycleIdx++;
+  for (const u of [primary, urls.find((x) => x !== primary)]) {
     try {
       const r = await fetch(u, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(9000) });
       if (diag) diag.push({ u: u.slice(-36), status: r.status });
-      if (!r.ok) continue;
-      const j = await r.json();
-      parseGeckoPoolsResponse(j, outMap);
+      if (r.ok) {
+        parseGeckoPoolsResponse(await r.json(), outMap);
+        if (!diag) break; // In live loop, 1 successful page per 60s keeps rate super low!
+      }
     } catch (e) {
       if (diag) diag.push({ u: u.slice(-36), err: e.message });
     }
-    await sleep(600);
+    await sleep(800);
   }
   return outMap;
 }
@@ -392,16 +385,17 @@ async function fetchActivePoolsFromGecko(poolAddrs, activeTradesList = []) {
     try {
       const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/${chunk}`, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(9000),
+        signal: AbortSignal.timeout(8000),
       });
       if (r.ok) {
         const j = await r.json();
         for (const item of j?.data || []) {
           const a = item.attributes || {};
-          if (a.address) {
+          if (a.address && Number(a.base_token_price_usd) > 0) {
             byPool.set(a.address, {
-              priceUsd: Number(a.base_token_price_usd || 0),
+              priceUsd: Number(a.base_token_price_usd),
               mc: Number(a.fdv_usd || a.market_cap_usd || 0),
+              source: 'gecko_multi',
             });
           }
         }
@@ -409,48 +403,23 @@ async function fetchActivePoolsFromGecko(poolAddrs, activeTradesList = []) {
     } catch {}
   }
 
-  // Fallback per missing pool using single pool fetch or Jupiter lite-api / price check
-  for (const addr of uniq) {
-    if (byPool.has(addr)) continue;
-    try {
-      await sleep(300);
-      const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${addr}`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (r.ok) {
-        const a = (await r.json())?.data?.attributes || {};
-        if (a.address && Number(a.base_token_price_usd) > 0) {
-          byPool.set(a.address, {
-            priceUsd: Number(a.base_token_price_usd),
-            mc: Number(a.fdv_usd || a.market_cap_usd || 0),
-          });
-        }
+  // Fallback per missing active trade using direct Helius on-chain latest swaps (NEVER 429s!)
+  for (const t of activeTradesList) {
+    if (byPool.has(t.poolAddress)) continue;
+    const prices = await getHeliusSwapPrices(t.ca, 12);
+    if (prices.length >= 2) {
+      const top3 = prices.slice(0, Math.min(5, prices.length)).sort((a, b) => a - b);
+      const medSolPer1M = top3[Math.floor(top3.length / 2)];
+      const estPriceUsd = (medSolPer1M / 1_000_000) * lastSolUsd;
+      if (estPriceUsd > 0 && t.entryPriceUsd > 0) {
+        byPool.set(t.poolAddress, {
+          priceUsd: estPriceUsd,
+          mc: Math.round(t.entryMc * (estPriceUsd / t.entryPriceUsd)),
+          source: 'helius_live',
+        });
       }
-    } catch {}
+    }
   }
-
-  // Fallback #2 via Jupiter Price API v2 if any active trade CA still missing
-  const missingTrades = activeTradesList.filter((t) => !byPool.has(t.poolAddress));
-  if (missingTrades.length) {
-    try {
-      const ids = missingTrades.map((t) => t.ca).join(',');
-      const jr = await fetch(`https://lite-api.jup.ag/price/v2?ids=${ids}`, { signal: AbortSignal.timeout(8000) });
-      if (jr.ok) {
-        const jj = await jr.json();
-        for (const t of missingTrades) {
-          const jp = Number(jj?.data?.[t.ca]?.price || 0);
-          if (jp > 0 && t.entryPriceUsd > 0) {
-            byPool.set(t.poolAddress, {
-              priceUsd: jp,
-              mc: Math.round(t.entryMc * (jp / t.entryPriceUsd)),
-            });
-          }
-        }
-      }
-    } catch {}
-  }
-
   return byPool;
 }
 
