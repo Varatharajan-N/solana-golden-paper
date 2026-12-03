@@ -1,0 +1,12 @@
+{
+  "name": "solana-golden-paper",
+  "version": "1.0.0",
+  "description": "24/7 Solana 4-Rule Golden Shallow-Dip Paper Trader with Real-Money Friction Simulator & Web Dashboard",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

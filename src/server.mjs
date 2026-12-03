@@ -1,0 +1,598 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const PORT = Number(process.env.PORT || 10000);
+const SYS_PROG = '11111111111111111111111111111111';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const IGNORED = new Set([
+  'So11111111111111111111111111111111111111112',
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+  'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN',
+  'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So',
+]);
+
+const CONFIG = {
+  tradeSizeSol: 0.50,
+  initialBankrollSol: 10.0,
+  maxOpenTrades: 5,
+  scanIntervalMs: 45_000,
+  pricePollMs: 15_000,
+  minAgeMin: 8,
+  maxAgeMin: 120,
+  minMcUsd: 60_000,
+  maxMcUsd: 500_000,
+  minLiqUsd: 18_000,
+  minVol1hUsd: 25_000,
+  maxTop10Pct: 20.0,
+  dipMinPct: -35.0,   // Golden Rule 1: Shallow Dip (-20% to -35%)
+  dipMaxPct: -20.0,
+  maxMultFromLow: 2.5, // Golden Rule 4: Entry < 2.5x from launch/2h low
+  tp1Mult: 1.50,      // +50% Sell 50%
+  slMult: 0.72,       // -28% Hard SL
+  trailMult: 0.80,    // -20% Trailing Stop on moonbag (min 1.0x floor)
+  maxHoldMs: 4 * 3600 * 1000,
+  feePct: 0.045,      // 4.5% real DEX fee + slippage
+  gasSol: 0.0025,     // Solana priority + Jito tip
+  cooldownMs: 3 * 3600 * 1000,
+};
+
+function getRpcUrls() {
+  const urls = [];
+  if (process.env.SOLANA_RPC_URL) urls.push(process.env.SOLANA_RPC_URL.trim());
+  if (process.env.HELIUS_API_KEY) urls.push(`https://mainnet.helius-rpc.com/?api-key=${process.env.HELIUS_API_KEY.trim()}`);
+  if (process.env.SOLANA_FALLBACK_RPCS) {
+    for (const u of process.env.SOLANA_FALLBACK_RPCS.split(',')) if (u.trim()) urls.push(u.trim());
+  }
+  if (!urls.length) urls.push('https://api.mainnet-beta.solana.com');
+  return [...new Set(urls)];
+}
+
+const RPC_URLS = getRpcUrls();
+let rpcIdx = 0;
+
+async function rpcCall(method, params) {
+  for (let i = 0; i < RPC_URLS.length; i++) {
+    const url = RPC_URLS[(rpcIdx + i) % RPC_URLS.length];
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j.error) continue;
+      rpcIdx = (rpcIdx + i) % RPC_URLS.length;
+      return j.result;
+    } catch {}
+  }
+  return null;
+}
+
+function getIstParts(date = new Date()) {
+  const shifted = new Date(date.getTime() + 19800 * 1000);
+  const hour = shifted.getUTCHours();
+  const min = shifted.getUTCMinutes();
+  const str = shifted.toISOString().replace('T', ' ').slice(5, 19);
+  return { hour, min, str, isAfternoonPause: hour >= 12 && hour < 18 };
+}
+
+function fmtUsd(n) {
+  if (!n || n <= 0) return '$0';
+  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
+  return `$${n.toFixed(0)}`;
+}
+
+const DATA_DIR = path.resolve('data');
+const STATE_FILE = path.join(DATA_DIR, 'golden_ledger.json');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+let state = {
+  startedAtIST: getIstParts().str,
+  initialBankrollSol: CONFIG.initialBankrollSol,
+  currentRealBankrollSol: CONFIG.initialBankrollSol,
+  currentPaperBankrollSol: CONFIG.initialBankrollSol,
+  activeTrades: [],
+  closedTrades: [],
+  recentLogs: [],
+  enteredCas: {}, // ca -> lastEntryMs
+  lastScanIST: '-',
+  lastScanCandidates: 0,
+};
+
+function addLog(msg) {
+  const line = `[${getIstParts().str} IST] ${msg}`;
+  console.log(line);
+  state.recentLogs.unshift(line);
+  if (state.recentLogs.length > 40) state.recentLogs.length = 40;
+}
+
+async function loadState() {
+  if (fs.existsSync(STATE_FILE)) {
+    try {
+      state = { ...state, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) };
+      addLog('Loaded state from local disk.');
+      return;
+    } catch {}
+  }
+  const token = process.env.STATE_TOKEN;
+  const repo = process.env.STATE_REPO;
+  if (token && repo) {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${repo}/contents/golden_ledger.json`, {
+        headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github+json' },
+      });
+      if (r.ok) {
+        const j = await r.json();
+        const raw = Buffer.from(j.content || '', 'base64').toString('utf8');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.currentRealBankrollSol === 'number') {
+            state = { ...state, ...parsed };
+            addLog(`Restored state from private repo (${state.closedTrades.length} closed, ${state.activeTrades.length} active).`);
+          }
+        }
+      }
+    } catch (e) {
+      addLog(`State restore skipped: ${e.message}`);
+    }
+  }
+}
+
+let lastRemoteSave = 0;
+async function saveState(forceRemote = false) {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+  } catch {}
+  const token = process.env.STATE_TOKEN;
+  const repo = process.env.STATE_REPO;
+  if (token && repo && (forceRemote || Date.now() - lastRemoteSave > 180_000)) {
+    lastRemoteSave = Date.now();
+    try {
+      const h = { Authorization: `token ${token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' };
+      const cur = await fetch(`https://api.github.com/repos/${repo}/contents/golden_ledger.json`, { headers: h });
+      const sha = cur.ok ? (await cur.json()).sha : undefined;
+      await fetch(`https://api.github.com/repos/${repo}/contents/golden_ledger.json`, {
+        method: 'PUT',
+        headers: h,
+        body: JSON.stringify({
+          message: `Update ledger ${getIstParts().str}`,
+          content: Buffer.from(JSON.stringify(state, null, 2)).toString('base64'),
+          ...(sha ? { sha } : {}),
+        }),
+      });
+    } catch {}
+  }
+}
+
+async function sendTelegram(text) {
+  const bot = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!bot || !chatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true }),
+    });
+  } catch {}
+}
+
+const safetyCache = new Map();
+const ohlcvCache = new Map();
+
+async function checkSafetyCached(ca) {
+  const c = safetyCache.get(ca);
+  if (c && Date.now() - c.ts < 600_000) return c;
+  try {
+    const [mintInfo, supplyRes, largestRes] = await Promise.all([
+      rpcCall('getAccountInfo', [ca, { encoding: 'jsonParsed' }]),
+      rpcCall('getTokenSupply', [ca]),
+      rpcCall('getTokenLargestAccounts', [ca]),
+    ]);
+    const info = mintInfo?.value?.data?.parsed?.info || {};
+    const mintOk = info.mintAuthority === null || info.mintAuthority === undefined;
+    const freezeOk = info.freezeAuthority === null || info.freezeAuthority === undefined;
+    if (!mintOk || !freezeOk) {
+      const res = { ok: false, reason: 'Mint/Freeze not revoked', top10Pct: null, ts: Date.now() };
+      safetyCache.set(ca, res);
+      return res;
+    }
+
+    const totalUi = Number(supplyRes?.value?.uiAmount || 0);
+    const topAccs = (largestRes?.value || []).slice(0, 15);
+    let top10Pct = 0;
+    if (topAccs.length && totalUi > 0) {
+      const tokInfos = await rpcCall('getMultipleAccounts', [topAccs.map((a) => a.address), { encoding: 'jsonParsed' }]);
+      const entries = [];
+      const owners = [];
+      for (let i = 0; i < topAccs.length; i++) {
+        const amt = Number(topAccs[i].uiAmount || 0);
+        const owner = tokInfos?.value?.[i]?.data?.parsed?.info?.owner || null;
+        entries.push({ pct: (amt / totalUi) * 100, owner });
+        if (owner) owners.push(owner);
+      }
+      const uniq = [...new Set(owners)];
+      const ownerInfos = uniq.length ? await rpcCall('getMultipleAccounts', [uniq, { encoding: 'base64' }]) : null;
+      const progMap = new Map();
+      for (let i = 0; i < uniq.length; i++) progMap.set(uniq[i], ownerInfos?.value?.[i]?.owner || null);
+      const humans = entries.filter((e) => !e.owner || !progMap.get(e.owner) || progMap.get(e.owner) === SYS_PROG);
+      top10Pct = humans.slice(0, 10).reduce((s, x) => s + x.pct, 0);
+    }
+
+    const ok = top10Pct <= CONFIG.maxTop10Pct;
+    const res = { ok, reason: ok ? 'Safe' : `Top10 ${top10Pct.toFixed(1)}% > 20%`, top10Pct: Number(top10Pct.toFixed(1)), ts: Date.now() };
+    safetyCache.set(ca, res);
+    return res;
+  } catch {
+    return { ok: false, reason: 'RPC check failed', top10Pct: null, ts: Date.now() };
+  }
+}
+
+async function fetch2hRange(ca, pairAddr) {
+  const c = ohlcvCache.get(ca);
+  if (c && Date.now() - c.ts < 120_000) return c;
+  try {
+    await sleep(400);
+    const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pairAddr}/ohlcv/minute?aggregate=1&limit=120`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) return c || null;
+    const j = await r.json();
+    const list = j?.data?.attributes?.ohlcv_list || [];
+    if (!list.length) return c || null;
+    const highUsd = Math.max(...list.map((x) => Number(x[2] || 0)));
+    const lowUsd = Math.min(...list.filter((x) => Number(x[3]) > 0).map((x) => Number(x[3])));
+    if (highUsd > 0 && lowUsd > 0) {
+      const res = { highUsd, lowUsd, ts: Date.now() };
+      ohlcvCache.set(ca, res);
+      return res;
+    }
+  } catch {}
+  return c || null;
+}
+
+async function discoverCandidates() {
+  const cas = new Set();
+  const urls = [
+    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1',
+    'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=2',
+    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1',
+    'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2',
+    'https://api.dexscreener.com/token-boosts/latest/v1',
+    'https://api.dexscreener.com/token-profiles/latest/v1',
+    'https://api.dexscreener.com/token-boosts/top/v1',
+  ];
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (u.includes('geckoterminal')) {
+        for (const p of j?.data || []) {
+          const ca = (p?.relationships?.base_token?.data?.id || '').replace('solana_', '');
+          if (ca.length >= 32 && !IGNORED.has(ca)) cas.add(ca);
+        }
+      } else {
+        for (const it of j || []) {
+          if (it.chainId === 'solana' && it.tokenAddress && !IGNORED.has(it.tokenAddress)) cas.add(it.tokenAddress);
+        }
+      }
+    } catch {}
+    await sleep(120);
+  }
+  return [...cas];
+}
+
+async function fetchPairsMap(cas) {
+  const bestByCa = new Map();
+  for (let i = 0; i < cas.length; i += 30) {
+    const chunk = cas.slice(i, i + 30).join(',');
+    try {
+      const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${chunk}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) continue;
+      const j = await r.json();
+      for (const p of j?.pairs || []) {
+        if (p.chainId !== 'solana') continue;
+        const ca = p.baseToken?.address;
+        if (!ca || IGNORED.has(ca)) continue;
+        const cur = bestByCa.get(ca);
+        if (!cur || (p.liquidity?.usd || 0) > (cur.liquidity?.usd || 0)) bestByCa.set(ca, p);
+      }
+    } catch {}
+    await sleep(100);
+  }
+  return bestByCa;
+}
+
+let tradeSeq = 1;
+async function traderLoop() {
+  let lastScanMs = 0;
+  tradeSeq = state.closedTrades.length + state.activeTrades.length + 1;
+
+  while (true) {
+    try {
+      const now = Date.now();
+      const ist = getIstParts();
+
+      // 1. Monitor active trades every 15s (always active, even during afternoon pause)
+      if (state.activeTrades.length > 0) {
+        const pairsMap = await fetchPairsMap(state.activeTrades.map((t) => t.ca));
+        const remaining = [];
+        let changed = false;
+
+        for (const tr of state.activeTrades) {
+          const p = pairsMap.get(tr.ca);
+          if (!p || !Number(p.priceUsd)) {
+            remaining.push(tr);
+            continue;
+          }
+          const curPrice = Number(p.priceUsd);
+          const curMc = Number(p.fdv || p.marketCap || 0);
+          const mult = curPrice / tr.entryPriceUsd;
+          if (mult > tr.highestMult) {
+            tr.highestMult = mult;
+            tr.highestMc = Math.max(tr.highestMc, curMc);
+          }
+
+          let closedNow = false;
+          let reason = '';
+          let grossReturnMult = mult;
+
+          if (!tr.tp1Hit) {
+            if (mult <= CONFIG.slMult) {
+              closedNow = true;
+              reason = 'SL -28%';
+              grossReturnMult = mult;
+            } else if (mult >= CONFIG.tp1Mult) {
+              tr.tp1Hit = true;
+              tr.realizedHalfMult = 0.5 * CONFIG.tp1Mult;
+              tr.moonPeakMult = mult;
+              changed = true;
+              addLog(`[TP1 +50%] ${tr.symbol} hit ${mult.toFixed(2)}x (${fmtUsd(curMc)})! Sold 50%, trailing moonbag.`);
+              await sendTelegram(`🟡 <b>TP1 +50% HIT: ${tr.symbol}</b>\nSold 50% at ${fmtUsd(curMc)} (${mult.toFixed(2)}x). Initial locked!`);
+            } else if (now - tr.entryMs >= CONFIG.maxHoldMs) {
+              closedNow = true;
+              reason = '4h-Timeout';
+              grossReturnMult = mult;
+            }
+          } else {
+            if (mult > tr.moonPeakMult) tr.moonPeakMult = mult;
+            const trailFloor = Math.max(1.0, tr.moonPeakMult * CONFIG.trailMult);
+            if (mult <= trailFloor) {
+              closedNow = true;
+              reason = `TP1(+50%)+Trail(${tr.moonPeakMult.toFixed(2)}xPk)`;
+              grossReturnMult = tr.realizedHalfMult + 0.5 * mult;
+            } else if (now - tr.entryMs >= CONFIG.maxHoldMs) {
+              closedNow = true;
+              reason = `TP1(+50%)+4hEnd`;
+              grossReturnMult = tr.realizedHalfMult + 0.5 * mult;
+            }
+          }
+
+          tr.lastPriceUsd = curPrice;
+          tr.lastMc = Math.round(curMc);
+          tr.lastMult = Number(mult.toFixed(3));
+
+          if (closedNow) {
+            changed = true;
+            const grossPct = grossReturnMult - 1;
+            const paperPnl = CONFIG.tradeSizeSol * grossPct;
+            const realPnl = paperPnl - CONFIG.tradeSizeSol * CONFIG.feePct - CONFIG.gasSol;
+            state.currentPaperBankrollSol = Number((state.currentPaperBankrollSol + paperPnl).toFixed(4));
+            state.currentRealBankrollSol = Number((state.currentRealBankrollSol + realPnl).toFixed(4));
+
+            const closed = {
+              ...tr,
+              exitTimeIST: ist.str,
+              exitMc: Math.round(curMc),
+              holdMins: Math.round((now - tr.entryMs) / 60000),
+              grossPct: Number((grossPct * 100).toFixed(1)),
+              paperPnlSol: Number(paperPnl.toFixed(4)),
+              realPnlSol: Number(realPnl.toFixed(4)),
+              reason,
+            };
+            state.closedTrades.unshift(closed);
+            const icon = realPnl > 0 ? '🟢' : '🔴';
+            addLog(`[EXIT] ${tr.id} ${tr.symbol} | ${reason} | Gross:${closed.grossPct >= 0 ? '+' : ''}${closed.grossPct}% | RealPnL:${realPnl >= 0 ? '+' : ''}${realPnl.toFixed(3)} SOL | Bankroll:${state.currentRealBankrollSol.toFixed(3)} SOL`);
+            await sendTelegram(`${icon} <b>EXIT: ${tr.symbol} (${tr.id})</b>\nReason: ${reason}\nEntry: ${fmtUsd(tr.entryMc)} -> Exit: ${fmtUsd(curMc)} (${closed.holdMins}m)\nReal PnL: <b>${realPnl >= 0 ? '+' : ''}${realPnl.toFixed(3)} SOL</b>\nBankroll: ${state.currentRealBankrollSol.toFixed(3)} SOL`);
+          } else {
+            remaining.push(tr);
+          }
+        }
+        state.activeTrades = remaining;
+        await saveState(changed);
+      }
+
+      // 2. Scan for new entries every 45s (only outside 12:00-18:00 IST!)
+      if (now - lastScanMs >= CONFIG.scanIntervalMs) {
+        lastScanMs = now;
+        state.lastScanIST = ist.str;
+
+        if (!ist.isAfternoonPause && state.activeTrades.length < CONFIG.maxOpenTrades) {
+          const cas = await discoverCandidates();
+          const pairsMap = await fetchPairsMap(cas);
+          const qualified = [];
+
+          for (const [ca, p] of pairsMap.entries()) {
+            const lastEntry = state.enteredCas[ca] || 0;
+            if (now - lastEntry < CONFIG.cooldownMs) continue;
+            if (state.activeTrades.some((t) => t.ca === ca)) continue;
+
+            const mc = Number(p.fdv || p.marketCap || 0);
+            const liq = Number(p.liquidity?.usd || 0);
+            const vol1h = Number(p.volume?.h1 || 0);
+            const buys5 = Number(p.txns?.m5?.buys || 0);
+            const sells5 = Number(p.txns?.m5?.sells || 0);
+            const chg5m = Number(p.priceChange?.m5 || 0);
+            const ageMin = p.pairCreatedAt ? (now - p.pairCreatedAt) / 60000 : 9999;
+
+            if (
+              ageMin >= CONFIG.minAgeMin &&
+              ageMin <= CONFIG.maxAgeMin &&
+              mc >= CONFIG.minMcUsd &&
+              mc <= CONFIG.maxMcUsd &&
+              liq >= CONFIG.minLiqUsd &&
+              vol1h >= CONFIG.minVol1hUsd &&
+              buys5 >= Math.max(8, sells5 * 1.0) &&
+              chg5m >= -5 &&
+              chg5m <= 30
+            ) {
+              qualified.push({ ca, p, mc, liq, vol1h, buys5, sells5, chg5m, ageMin: Math.round(ageMin) });
+            }
+          }
+
+          state.lastScanCandidates = qualified.length;
+          qualified.sort((a, b) => b.vol1h - a.vol1h);
+
+          for (const cand of qualified.slice(0, 6)) {
+            if (state.activeTrades.length >= CONFIG.maxOpenTrades) break;
+            const priceUsd = Number(cand.p.priceUsd || 0);
+            if (!priceUsd) continue;
+
+            const rng = await fetch2hRange(cand.ca, cand.p.pairAddress);
+            if (!rng) continue;
+            const dipPct = ((priceUsd - rng.highUsd) / rng.highUsd) * 100;
+            const multFromLow = priceUsd / rng.lowUsd;
+
+            // Rule 1 (Shallow Dip -20..-35%) & Rule 4 (<2.5x from low)
+            if (dipPct > CONFIG.dipMaxPct || dipPct < CONFIG.dipMinPct) continue;
+            if (multFromLow > CONFIG.maxMultFromLow) {
+              addLog(`[SKIP >2.5x] ${cand.p.baseToken?.symbol}: ${multFromLow.toFixed(1)}x from 2h low`);
+              continue;
+            }
+
+            // Rule 2 (Mint/Freeze + Top-10 <= 20%)
+            const safe = await checkSafetyCached(cand.ca);
+            if (!safe.ok) {
+              addLog(`[SKIP SAFETY] ${cand.p.baseToken?.symbol}: ${safe.reason}`);
+              continue;
+            }
+
+            const id = `GP-${String(tradeSeq++).padStart(3, '0')}`;
+            const tr = {
+              id,
+              ca: cand.ca,
+              symbol: cand.p.baseToken?.symbol || cand.ca.slice(0, 6),
+              ageAtEntryMin: cand.ageMin,
+              entryTimeIST: ist.str,
+              entryMs: now,
+              entryPriceUsd: priceUsd,
+              entryMc: Math.round(cand.mc),
+              liqUsd: Math.round(cand.liq),
+              vol1hUsd: Math.round(cand.vol1h),
+              top10Pct: safe.top10Pct,
+              dipPctAtEntry: Number(dipPct.toFixed(1)),
+              multFromLow: Number(multFromLow.toFixed(2)),
+              highestMult: 1.0,
+              highestMc: Math.round(cand.mc),
+              lastPriceUsd: priceUsd,
+              lastMc: Math.round(cand.mc),
+              lastMult: 1.0,
+              tp1Hit: false,
+              realizedHalfMult: 0,
+              moonPeakMult: 1.0,
+            };
+            state.activeTrades.push(tr);
+            state.enteredCas[cand.ca] = now;
+            addLog(`[ENTER] ${id} ${tr.symbol} (${tr.ageAtEntryMin}m) @ ${fmtUsd(tr.entryMc)} | Dip:${tr.dipPctAtEntry}% | Top10:${tr.top10Pct}% | ${tr.multFromLow}x low`);
+            await saveState(true);
+            await sendTelegram(`🔵 <b>GOLDEN PAPER BUY: ${tr.symbol} (${id})</b>\nCA: <code>${tr.ca}</code>\nMC: ${fmtUsd(tr.entryMc)} | Age: ${tr.ageAtEntryMin}m | Dip: ${tr.dipPctAtEntry}%\nTop10: ${tr.top10Pct}% | Liq: ${fmtUsd(tr.liqUsd)}\nSL: ${fmtUsd(tr.entryMc * CONFIG.slMult)} | TP1: ${fmtUsd(tr.entryMc * CONFIG.tp1Mult)}`);
+          }
+        }
+        await saveState(false);
+      }
+    } catch (err) {
+      addLog(`Loop err: ${err.message}`);
+    }
+    await sleep(CONFIG.pricePollMs);
+  }
+}
+
+function renderHtml() {
+  const ist = getIstParts();
+  const wins = state.closedTrades.filter((t) => t.realPnlSol > 0).length;
+  const losses = state.closedTrades.filter((t) => t.realPnlSol <= 0).length;
+  const total = state.closedTrades.length;
+  const wr = total ? ((wins / total) * 100).toFixed(1) : '0.0';
+  const netReal = state.currentRealBankrollSol - state.initialBankrollSol;
+  const netPaper = state.currentPaperBankrollSol - state.initialBankrollSol;
+
+  const activeRows = state.activeTrades.map((t) => {
+    const pct = ((t.lastMult - 1) * 100).toFixed(1);
+    const col = t.lastMult >= 1 ? '#22c55e' : '#ef4444';
+    return `<tr><td><b>${t.symbol}</b> <small>(${t.id})</small><br><small>${t.ageAtEntryMin}m • Top10:${t.top10Pct}%</small></td><td>${fmtUsd(t.entryMc)}<br><small>Dip ${t.dipPctAtEntry}%</small></td><td>${fmtUsd(t.lastMc)}<br><b style="color:${col}">${pct >= 0 ? '+' : ''}${pct}%</b></td><td>${t.tp1Hit ? 'TP1 LOCKED' : 'Watching'}</td></tr>`;
+  }).join('') || '<tr><td colspan="4" style="color:#94a3b8;text-align:center">No active trades right now</td></tr>';
+
+  const closedRows = state.closedTrades.slice(0, 25).map((t) => {
+    const col = t.realPnlSol > 0 ? '#22c55e' : '#ef4444';
+    return `<tr><td><b>${t.symbol}</b> <small>(${t.id})</small><br><small>${t.exitTimeIST}</small></td><td>${fmtUsd(t.entryMc)} -> ${fmtUsd(t.exitMc)}<br><small>${t.holdMins}m • ${t.reason}</small></td><td style="color:${col}"><b>${t.realPnlSol >= 0 ? '+' : ''}${t.realPnlSol.toFixed(3)} SOL</b><br><small>(Gross ${t.grossPct >= 0 ? '+' : ''}${t.grossPct}%)</small></td></tr>`;
+  }).join('') || '<tr><td colspan="3" style="color:#94a3b8;text-align:center">Waiting for first closed trade...</td></tr>';
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="20"><title>Golden Dip Paper Trader</title>
+  <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px;max-width:760px;margin:auto}h2{margin:0 0 6px} .badge{display:inline-block;padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700;background:${ist.isAfternoonPause ? '#78350f' : '#14532d'};color:#fff} .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:14px 0} .card{background:#1e293b;padding:12px;border-radius:10px} .lbl{font-size:12px;color:#94a3b8} .val{font-size:20px;font-weight:700;margin-top:4px} table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:10px;overflow:hidden;margin-bottom:16px} th,td{padding:10px;border-bottom:1px solid #334155;text-align:left;font-size:13px} th{color:#94a3b8;font-size:11px;text-transform:uppercase} pre{background:#020617;padding:10px;border-radius:8px;font-size:11px;overflow-x:auto;color:#94a3b8}</style></head>
+  <body>
+  <h2>Solana 4-Rule Golden Dip Paper Trader</h2>
+  <span class="badge">${ist.isAfternoonPause ? 'AFTERNOON PAUSE (12-6 PM IST)' : 'PRIME WINDOW ACTIVE (6 PM - 12 PM IST)'}</span>
+  <div style="font-size:12px;color:#94a3b8;margin-top:6px">Last scan: ${state.lastScanIST} IST • Started: ${state.startedAtIST} IST • Size: 0.50 SOL • Fees: -4.5% - 0.0025 SOL</div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Real-Sim Net PnL (After Fees)</div><div class="val" style="color:${netReal >= 0 ? '#22c55e' : '#ef4444'}">${netReal >= 0 ? '+' : ''}${netReal.toFixed(3)} SOL</div></div>
+    <div class="card"><div class="lbl">Win Rate (After Fees)</div><div class="val">${wr}% (${wins}W / ${losses}L)</div></div>
+    <div class="card"><div class="lbl">Current Real Bankroll</div><div class="val">${state.currentRealBankrollSol.toFixed(3)} SOL</div></div>
+    <div class="card"><div class="lbl">Paper Gross PnL (No Fee)</div><div class="val">${netPaper >= 0 ? '+' : ''}${netPaper.toFixed(3)} SOL</div></div>
+  </div>
+  <h3>Active Trades (${state.activeTrades.length}/5)</h3>
+  <table><tr><th>Coin</th><th>Entry</th><th>Live</th><th>Status</th></tr>${activeRows}</table>
+  <h3>Closed Trades (${total})</h3>
+  <table><tr><th>Coin</th><th>Trade</th><th>Real Net PnL</th></tr>${closedRows}</table>
+  <h3>Recent Logs</h3><pre>${state.recentLogs.slice(0, 15).join('\n')}</pre>
+  </body></html>`;
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    const ist = getIstParts();
+    const wins = state.closedTrades.filter((t) => t.realPnlSol > 0).length;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: 'ok',
+      service: 'solana-golden-paper',
+      istTime: ist.str,
+      windowStatus: ist.isAfternoonPause ? 'AFTERNOON_PAUSE_12_18_IST' : 'PRIME_ACTIVE',
+      realBankrollSol: state.currentRealBankrollSol,
+      realNetPnlSol: Number((state.currentRealBankrollSol - state.initialBankrollSol).toFixed(4)),
+      closedTrades: state.closedTrades.length,
+      wins,
+      openTrades: state.activeTrades.length,
+      lastScanIST: state.lastScanIST,
+    }));
+    return;
+  }
+  if (req.url === '/ledger') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(state, null, 2));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(renderHtml());
+});
+
+async function boot() {
+  await loadState();
+  addLog(`Golden Dip Paper Trader booting on port ${PORT} with ${RPC_URLS.length} RPC endpoint(s)...`);
+  server.listen(PORT, '0.0.0.0', () => {
+    addLog(`HTTP dashboard & /health live on port ${PORT}`);
+  });
+  traderLoop();
+}
+
+boot();
