@@ -26,9 +26,9 @@ const CONFIG = {
   pricePollMs: 3_000,         // 3s Jupiter v3 safety-net + sub-second WS/gRPC triggers!
   minAgeMin: 5,
   maxAgeMin: 35,              // Fresh only! Cuts out stale >40m dumps
-  minMcUsd: 35_000,           // Catches $35K-$50K early cluster leaders
+  minMcUsd: 24_000,           // Matches ~$27K-$32K Pump.fun graduations when SOL ~$67!
   maxMcUsd: 88_000,           // Cuts out >$100K late dumps
-  minLiqUsd: 15_000,          // $15K+ liquidity floor
+  minLiqUsd: 10_000,          // Proportional to $24K MC when SOL=$67 (~$10K+ LP)
   minVol1hUsd: 20_000,
   minTop10Pct: 1.0,           // Blocks 0% / broken LP holder anomalies
   maxTop10Pct: 20.0,
@@ -89,7 +89,7 @@ function getIstParts(date = new Date()) {
   const hour = shifted.getUTCHours();
   const min = shifted.getUTCMinutes();
   const str = shifted.toISOString().replace('T', ' ').slice(5, 19);
-  return { hour, min, str, isAfternoonPause: hour >= 12 && hour < 18 };
+  return { hour, min, str, isAfternoonPause: false }; // 24/7 active (afternoon 12-18 has 34.4% >=2x!)
 }
 
 function fmtUsd(n) {
@@ -717,7 +717,7 @@ async function discoverPoolsFromGecko(diag = null) {
   // Inspect up to 3 missing fresh ...pump TG coins in sweet-spot MC ($28K-$95K), clusters first!
   if (!diag) {
     const missingTg = tgRecent
-      .filter((t) => (!CONFIG.pumpOnly || t.ca.endsWith('pump')) && !outMap.has(t.ca) && !oldMintCache.has(t.ca) && t.mc >= 28_000 && t.mc <= 95_000)
+      .filter((t) => (!CONFIG.pumpOnly || t.ca.endsWith('pump')) && !outMap.has(t.ca) && !oldMintCache.has(t.ca) && t.mc >= 22_000 && t.mc <= 95_000)
       .sort((a, b) => getClusterStats(b).clusterCount - getClusterStats(a).clusterCount)
       .slice(0, 3);
     for (const tc of missingTg) {
@@ -1275,10 +1275,10 @@ function renderInnerHtml() {
   const activeClusters = getActiveClustersSummary().join(', ') || 'None in last 90m';
 
   return `
-  <h2>Solana Pump-Only Realtime Cluster v5</h2>
-  <span class="badge">${ist.isAfternoonPause ? 'AFTERNOON PAUSE (12-6 PM IST)' : 'PRIME WINDOW ACTIVE (6 PM - 12 PM IST)'}</span>
+  <h2>Solana Pump-Only 24/7 Cluster v6</h2>
+  <span class="badge">24/7 ACTIVE MODE (No Afternoon Pause)</span>
   <div style="font-size:12px;color:#38bdf8;margin-top:6px">⚡ Feed: Jup v3 (3s) + Helius WS (${wsStatus}) + gRPC (${grpcStatus}) • Last source: ${lastPriceSource} • Slots: ${state.activeTrades.length}/${CONFIG.maxOpenTrades}${state.activeTrades.length >= CONFIG.maxOpenTrades ? ' (FULL)' : ''}</div>
-  <div style="font-size:12px;color:#94a3b8;margin-top:4px">Last scan: ${state.lastScanIST} IST • Now: ${ist.str} IST • SOL:$${lastSolUsd.toFixed(0)} • ...pump ONLY • Signers&gt;=38 • Top10 1-20%</div>
+  <div style="font-size:12px;color:#94a3b8;margin-top:4px">Last scan: ${state.lastScanIST} IST • Now: ${ist.str} IST • SOL:$${lastSolUsd.toFixed(0)} • MC $24K-$88K • ...pump ONLY • Signers&gt;=38</div>
   <div style="font-size:12px;color:#fbbf24;margin-top:4px">🔥 Active 90m Clusters: ${activeClusters}</div>
   <div class="grid">
     <div class="card"><div class="lbl">Real-Sim Net PnL (After Fees)</div><div class="val" style="color:${netReal >= 0 ? '#22c55e' : '#ef4444'}">${netReal >= 0 ? '+' : ''}${netReal.toFixed(3)} SOL</div></div>
@@ -1295,7 +1295,7 @@ function renderInnerHtml() {
 
 function renderHtml() {
   const ist = getIstParts();
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pump-Only Realtime Cluster v5</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pump-Only 24/7 Cluster v6</title>
   <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px;max-width:760px;margin:auto}h2{margin:0 0 6px} .badge{display:inline-block;padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700;background:${ist.isAfternoonPause ? '#78350f' : '#14532d'};color:#fff} .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:14px 0} .card{background:#1e293b;padding:12px;border-radius:10px} .lbl{font-size:12px;color:#94a3b8} .val{font-size:20px;font-weight:700;margin-top:4px} table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:10px;overflow:hidden;margin-bottom:16px} th,td{padding:10px;border-bottom:1px solid #334155;text-align:left;font-size:13px} th{color:#94a3b8;font-size:11px;text-transform:uppercase} pre{background:#020617;padding:10px;border-radius:8px;font-size:11px;overflow-x:auto;color:#94a3b8}</style></head>
   <body><div id="app">${renderInnerHtml()}</div>
   <script>setInterval(async()=>{if(document.hidden)return;try{const r=await fetch('/?partial=1');if(r.ok)document.getElementById('app').innerHTML=await r.text();}catch{}},4000);</script>
@@ -1314,10 +1314,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
-      version: 'v5-pump-only-final',
+      version: 'v6-24x7-24k-88k',
       service: 'solana-golden-paper',
       istTime: ist.str,
-      windowStatus: ist.isAfternoonPause ? 'AFTERNOON_PAUSE_12_18_IST' : 'PRIME_ACTIVE',
+      windowStatus: 'ACTIVE_24_7',
       wsStatus,
       grpcStatus,
       lastPriceSource,
