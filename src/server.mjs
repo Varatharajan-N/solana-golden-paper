@@ -40,7 +40,8 @@ const CONFIG = {
   tp1Mult: 1.55,              // +55% Sell 50%
   slMult: 0.72,               // -28% Hard SL
   trailMult: 0.72,            // -28% Wider Trailing Stop on moonbag (lets 6x-7x runners breathe!)
-  maxHoldMs: 4 * 3600 * 1000,
+  maxHoldMs: 90 * 60 * 1000,  // 90m max hold (frees wash-bot slots fast!)
+  stallExitMs: 45 * 60 * 1000,// 45m early exit if stuck flat (<1.12x) without TP1
   feePct: 0.045,              // 4.5% real DEX fee + slippage
   gasSol: 0.0025,             // Solana priority + Jito tip
   cooldownMs: 3 * 3600 * 1000,
@@ -329,28 +330,38 @@ async function checkSafetyCached(ca) {
   }
 }
 
-let lastSolUsd = 72.0;
+let lastSolUsd = 135.0;
+let lastSolUsdFetchMs = 0;
 
-async function getHeliusSwapPrices(ca, limit = 100) {
+async function getHeliusSwapPrices(ca, limit = 100, maxAgeSec = 0) {
   try {
     const txsRes = await rpcCall('getTransactionsForAddress', [
       ca,
       { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit, sortOrder: 'desc', filters: { status: 'succeeded' } },
     ]);
     const txs = txsRes?.data || [];
+    const nowSec = Math.floor(Date.now() / 1000);
     const prices = [];
+    let latestPoolWsol = 0;
     for (const tx of txs) {
       if (!tx || tx.meta?.err) continue;
+      if (maxAgeSec > 0 && tx.blockTime && (nowSec - tx.blockTime) > maxAgeSec) continue;
       const rawKeys = tx?.transaction?.message?.accountKeys || [];
       const fp = typeof rawKeys[0] === 'string' ? rawKeys[0] : rawKeys[0]?.pubkey;
       if (!fp) continue;
+      for (const b of tx.meta?.postTokenBalances || []) {
+        if (b.mint === WSOL && b.owner !== fp) {
+          const amt = Number(b.uiTokenAmount?.uiAmount || 0);
+          if (amt > latestPoolWsol && amt < 5000) latestPoolWsol = amt;
+        }
+      }
       const preT = (tx.meta?.preTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
       const postT = (tx.meta?.postTokenBalances || []).filter((b) => b.owner === fp && b.mint === ca).reduce((s, b) => s + Number(b.uiTokenAmount?.uiAmount || 0), 0);
       const tokDelta = Math.abs(postT - preT);
       if (tokDelta < 100) continue;
       let wPre = 0, wPost = 0;
-      for (const b of tx.meta?.preTokenBalances || []) if (b.owner === fp && b.mint === 'So11111111111111111111111111111111111111112') wPre += Number(b.uiTokenAmount?.uiAmount || 0);
-      for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === 'So11111111111111111111111111111111111111112') wPost += Number(b.uiTokenAmount?.uiAmount || 0);
+      for (const b of tx.meta?.preTokenBalances || []) if (b.owner === fp && b.mint === WSOL) wPre += Number(b.uiTokenAmount?.uiAmount || 0);
+      for (const b of tx.meta?.postTokenBalances || []) if (b.owner === fp && b.mint === WSOL) wPost += Number(b.uiTokenAmount?.uiAmount || 0);
       const nat = ((tx.meta?.postBalances?.[0] || 0) - (tx.meta?.preBalances?.[0] || 0)) / 1e9;
       const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
       if (solAmt >= 0.005 && solAmt <= 100) {
@@ -358,9 +369,10 @@ async function getHeliusSwapPrices(ca, limit = 100) {
         if (pSol > 0 && pSol < 500) prices.push(pSol);
       }
     }
+    if (maxAgeSec > 0) return { prices, latestPoolWsol };
     return prices; // newest first!
   } catch {
-    return [];
+    return maxAgeSec > 0 ? { prices: [], latestPoolWsol: 0 } : [];
   }
 }
 
@@ -657,6 +669,10 @@ async function fetchTelegramRecentCalls() {
 }
 
 async function discoverPoolsFromGecko(diag = null) {
+  if (Date.now() - lastSolUsdFetchMs > 60_000) {
+    await fetchJupiterPricesV3([]);
+    lastSolUsdFetchMs = Date.now();
+  }
   const outMap = new Map();
   const urls = [
     'https://api.geckoterminal.com/api/v2/networks/solana/dexes/pumpswap/pools?page=1&include=base_token',
@@ -768,11 +784,11 @@ async function fetchActivePoolsFromGecko(poolAddrs, activeTradesList = []) {
     } catch {}
   }
 
-  // Tier 3: Helius direct swaps ONLY if both Jupiter & Gecko missed
+  // Tier 3: Helius direct swaps ONLY if both Jupiter & Gecko missed (last 12m swaps ONLY + LP Rug detection!)
   for (const t of activeTradesList) {
     if (byPool.has(t.poolAddress)) continue;
-    const prices = await getHeliusSwapPrices(t.ca, 30);
-    if (prices.length >= 1) {
+    const { prices, latestPoolWsol } = await getHeliusSwapPrices(t.ca, 30, 720);
+    if (prices.length >= 1 && (latestPoolWsol === 0 || latestPoolWsol >= 1.5)) {
       const top3 = prices.slice(0, Math.min(5, prices.length)).sort((a, b) => a - b);
       const medSolPer1M = top3[Math.floor(top3.length / 2)];
       const estPriceUsd = (medSolPer1M / 1_000_000) * lastSolUsd;
@@ -783,6 +799,13 @@ async function fetchActivePoolsFromGecko(poolAddrs, activeTradesList = []) {
           source: 'helius_live',
         });
       }
+    } else if (Date.now() - t.entryMs >= 5 * 60_000) {
+      byPool.set(t.poolAddress, {
+        deadRug: true,
+        priceUsd: t.entryPriceUsd * 0.01,
+        mc: Math.round(t.entryMc * 0.01),
+        source: 'lp_rug_check',
+      });
     }
   }
   return byPool;
@@ -817,9 +840,19 @@ async function evaluateActiveTrades() {
         continue;
       }
       lastPriceSource = p.source;
+      if (p.deadRug) {
+        tr.deadTicks = (tr.deadTicks || 0) + 1;
+        if (tr.deadTicks < 3) {
+          remaining.push(tr);
+          continue;
+        }
+      } else {
+        tr.deadTicks = 0;
+      }
+
       const curPrice = p.priceUsd;
       const curMc = p.mc || tr.lastMc;
-      const stepRatio = tr.lastPriceUsd > 0 ? curPrice / tr.lastPriceUsd : 1;
+      const stepRatio = !p.deadRug && tr.lastPriceUsd > 0 ? curPrice / tr.lastPriceUsd : 1;
       if ((stepRatio >= 2.2 || stepRatio <= 0.45) && !tr.pendingExtreme) {
         tr.pendingExtreme = true;
         remaining.push(tr); // require 2 consecutive polls on >2.2x single-tick jumps/drops
@@ -837,7 +870,11 @@ async function evaluateActiveTrades() {
       let reason = '';
       let grossReturnMult = mult;
 
-      if (!tr.tp1Hit) {
+      if (p.deadRug && tr.deadTicks >= 3) {
+        closedNow = true;
+        reason = 'LP-RUG/DEAD';
+        grossReturnMult = tr.tp1Hit ? tr.realizedHalfMult + 0.5 * 0.01 : 0.01;
+      } else if (!tr.tp1Hit) {
         if (mult <= CONFIG.slMult) {
           closedNow = true;
           reason = 'SL -28%';
@@ -849,9 +886,13 @@ async function evaluateActiveTrades() {
           changed = true;
           addLog(`[TP1 +55%] ${tr.symbol} hit ${mult.toFixed(2)}x (${fmtUsd(curMc)})! Sold 50%, trailing moonbag (-28% wide trail).`);
           await sendTelegram(`🟡 <b>TP1 +55% HIT: ${tr.symbol}</b>\nSold 50% at ${fmtUsd(curMc)} (${mult.toFixed(2)}x). Initial locked!`);
+        } else if (now - tr.entryMs >= CONFIG.stallExitMs && mult < 1.12) {
+          closedNow = true;
+          reason = '45m-Stall';
+          grossReturnMult = mult;
         } else if (now - tr.entryMs >= CONFIG.maxHoldMs) {
           closedNow = true;
-          reason = '4h-Timeout';
+          reason = '90m-Timeout';
           grossReturnMult = mult;
         }
       } else {
@@ -863,7 +904,7 @@ async function evaluateActiveTrades() {
           grossReturnMult = tr.realizedHalfMult + 0.5 * mult;
         } else if (now - tr.entryMs >= CONFIG.maxHoldMs) {
           closedNow = true;
-          reason = `TP1(+55%)+4hEnd`;
+          reason = `TP1(+55%)+90mEnd`;
           grossReturnMult = tr.realizedHalfMult + 0.5 * mult;
         }
       }
@@ -1177,6 +1218,8 @@ async function traderLoop() {
             await saveState(true);
             await sendTelegram(`${isCluster ? '🔥' : '🔵'} <b>${tag} BUY: ${tr.symbol} (${id})</b>\nCA: <code>${tr.ca}</code>\nMC: ${fmtUsd(tr.entryMc)} | Age: ${tr.ageAtEntryMin}m | Dip: ${tr.dipPctAtEntry}%\nTop10: ${tr.top10Pct}% | Liq: ${fmtUsd(tr.liqUsd)}\nSL: ${fmtUsd(tr.entryMc * CONFIG.slMult)} | TP1: ${fmtUsd(tr.entryMc * CONFIG.tp1Mult)}`);
           }
+        } else if (state.activeTrades.length >= CONFIG.maxOpenTrades && scanCycleIdx++ % 4 === 0) {
+          addLog(`Monitor: ${state.activeTrades.length}/${CONFIG.maxOpenTrades} slots FULL — tracking live exits (${state.activeTrades.map((t) => `${t.symbol}:${((t.lastMult - 1) * 100).toFixed(0)}%`).join(', ')})`);
         }
         await saveState(false);
       }
@@ -1212,10 +1255,10 @@ function renderInnerHtml() {
   const activeClusters = getActiveClustersSummary().join(', ') || 'None in last 90m';
 
   return `
-  <h2>Solana Realtime Cluster & Golden Dip v3</h2>
+  <h2>Solana Realtime Cluster & Golden Dip v4</h2>
   <span class="badge">${ist.isAfternoonPause ? 'AFTERNOON PAUSE (12-6 PM IST)' : 'PRIME WINDOW ACTIVE (6 PM - 12 PM IST)'}</span>
-  <div style="font-size:12px;color:#38bdf8;margin-top:6px">⚡ Feed: Jup v3 (3s) + Helius WS (${wsStatus}) + gRPC (${grpcStatus}) • Last source: ${lastPriceSource} • Scan: 45s</div>
-  <div style="font-size:12px;color:#94a3b8;margin-top:4px">Last scan: ${state.lastScanIST} IST • Now: ${ist.str} IST • MC $35K-$88K • Age 5-35m • Fees: -4.5% - 0.0025 SOL</div>
+  <div style="font-size:12px;color:#38bdf8;margin-top:6px">⚡ Feed: Jup v3 (3s) + Helius WS (${wsStatus}) + gRPC (${grpcStatus}) • Last source: ${lastPriceSource} • Slots: ${state.activeTrades.length}/${CONFIG.maxOpenTrades}${state.activeTrades.length >= CONFIG.maxOpenTrades ? ' (FULL)' : ''}</div>
+  <div style="font-size:12px;color:#94a3b8;margin-top:4px">Last scan: ${state.lastScanIST} IST • Now: ${ist.str} IST • SOL:$${lastSolUsd.toFixed(0)} • MaxHold:90m (Stall:45m)</div>
   <div style="font-size:12px;color:#fbbf24;margin-top:4px">🔥 Active 90m Clusters: ${activeClusters}</div>
   <div class="grid">
     <div class="card"><div class="lbl">Real-Sim Net PnL (After Fees)</div><div class="val" style="color:${netReal >= 0 ? '#22c55e' : '#ef4444'}">${netReal >= 0 ? '+' : ''}${netReal.toFixed(3)} SOL</div></div>
@@ -1251,7 +1294,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
-      version: 'v3-realtime-ws-jup',
+      version: 'v4-rugfix-90m',
       service: 'solana-golden-paper',
       istTime: ist.str,
       windowStatus: ist.isAfternoonPause ? 'AFTERNOON_PAUSE_12_18_IST' : 'PRIME_ACTIVE',
@@ -1309,7 +1352,9 @@ const server = http.createServer((req, res) => {
 
 async function boot() {
   await loadState();
-  addLog(`Golden Dip Paper Trader booting on port ${PORT} with ${RPC_URLS.length} RPC endpoint(s)...`);
+  await fetchJupiterPricesV3([]);
+  lastSolUsdFetchMs = Date.now();
+  addLog(`Realtime Cluster Paper Trader v4 booting on port ${PORT} (SOL=$${lastSolUsd.toFixed(1)})...`);
   server.listen(PORT, '0.0.0.0', () => {
     addLog(`HTTP dashboard & /health live on port ${PORT}`);
   });
