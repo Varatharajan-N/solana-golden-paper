@@ -30,7 +30,10 @@ const CONFIG = {
   maxMcUsd: 88_000,           // Cuts out >$100K late dumps
   minLiqUsd: 15_000,          // $15K+ liquidity floor
   minVol1hUsd: 20_000,
+  minTop10Pct: 1.0,           // Blocks 0% / broken LP holder anomalies
   maxTop10Pct: 20.0,
+  minUniqueSigners: 38,       // Anti-wash-bot: require >=38 distinct wallets in recent 80 txs
+  pumpOnly: true,             // STRICT: ...pump LP-locked tokens ONLY (bans custom LP rugs!)
   dipMinPct: -35.0,           // Standalone Golden Rule 1: Shallow Dip (-20% to -35%)
   dipMaxPct: -20.0,
   clusterDipMinPct: -38.0,    // Cluster THE ONE dip range (-12% to -38%)
@@ -321,8 +324,9 @@ async function checkSafetyCached(ca) {
       top10Pct = humans.slice(0, 10).reduce((s, x) => s + x.pct, 0);
     }
 
-    const ok = top10Pct <= CONFIG.maxTop10Pct;
-    const res = { ok, reason: ok ? 'Safe' : `Top10 ${top10Pct.toFixed(1)}% > 20%`, top10Pct: Number(top10Pct.toFixed(1)), ts: Date.now() };
+    const ok = top10Pct >= CONFIG.minTop10Pct && top10Pct <= CONFIG.maxTop10Pct;
+    const reason = ok ? 'Safe' : (top10Pct < CONFIG.minTop10Pct ? `Top10 ${top10Pct.toFixed(1)}% < 1% (Anomaly)` : `Top10 ${top10Pct.toFixed(1)}% > 20%`);
+    const res = { ok, reason, top10Pct: Number(top10Pct.toFixed(1)), ts: Date.now() };
     safetyCache.set(ca, res);
     return res;
   } catch {
@@ -342,6 +346,7 @@ async function getHeliusSwapPrices(ca, limit = 100, maxAgeSec = 0) {
     const txs = txsRes?.data || [];
     const nowSec = Math.floor(Date.now() / 1000);
     const prices = [];
+    const signers = new Set();
     let latestPoolWsol = 0;
     for (const tx of txs) {
       if (!tx || tx.meta?.err) continue;
@@ -366,13 +371,15 @@ async function getHeliusSwapPrices(ca, limit = 100, maxAgeSec = 0) {
       const solAmt = Math.abs(wPost - wPre) > 0.01 ? Math.abs(wPost - wPre) : Math.abs(nat);
       if (solAmt >= 0.005 && solAmt <= 100) {
         const pSol = (solAmt / tokDelta) * 1_000_000;
-        if (pSol > 0 && pSol < 500) prices.push(pSol);
+        if (pSol > 0 && pSol < 500) {
+          prices.push(pSol);
+          signers.add(fp);
+        }
       }
     }
-    if (maxAgeSec > 0) return { prices, latestPoolWsol };
-    return prices; // newest first!
+    return { prices, latestPoolWsol, uniqueSigners: signers.size };
   } catch {
-    return maxAgeSec > 0 ? { prices: [], latestPoolWsol: 0 } : [];
+    return { prices: [], latestPoolWsol: 0, uniqueSigners: 0 };
   }
 }
 
@@ -381,7 +388,7 @@ async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
   if (c && Date.now() - c.ts < 120_000) return c;
 
   // Tier 1: Helius RPC swaps FIRST (private API key -> zero shared-IP 429s!)
-  const prices = await getHeliusSwapPrices(ca, 100);
+  const { prices, uniqueSigners } = await getHeliusSwapPrices(ca, 80, 0);
   if (prices.length >= 5 && curPriceUsd > 0) {
     const latestSlice = prices.slice(0, 5).sort((a, b) => a - b);
     const curSol = latestSlice[Math.floor(latestSlice.length / 2)];
@@ -391,7 +398,7 @@ async function fetch2hRange(ca, pairAddr, curPriceUsd = 0) {
     if (curSol > 0 && lowSol > 0 && highSol > 0) {
       const highUsd = Math.max(curPriceUsd, curPriceUsd * (highSol / curSol));
       const lowUsd = Math.min(curPriceUsd, curPriceUsd * (lowSol / curSol));
-      const res = { highUsd, lowUsd, source: 'helius_swaps', ts: Date.now() };
+      const res = { highUsd, lowUsd, uniqueSigners, source: 'helius_swaps', ts: Date.now() };
       ohlcvCache.set(ca, res);
       return res;
     }
@@ -434,6 +441,7 @@ function parseGeckoPoolsResponse(j, outMap) {
     const baseId = item.relationships?.base_token?.data?.id || '';
     const ca = baseId.replace('solana_', '');
     if (!ca || ca.length < 32 || IGNORED.has(ca)) continue;
+    if (CONFIG.pumpOnly && !ca.endsWith('pump')) continue;
     const tMeta = tokenMeta.get(baseId) || {};
     const poolAddr = a.address;
     const liq = Number(a.reserve_in_usd || 0);
@@ -465,6 +473,7 @@ const oldMintCache = new Set(); // skip known >4h old mints in future PumpSwap s
 
 function extractSwapPoints(txs, ca) {
   const pts = [];
+  const signers = new Set();
   let volSol = 0, buys5 = 0, sells5 = 0, maxPoolWsol = 0;
   const nowSec = Math.floor(Date.now() / 1000);
   for (const tx of txs) {
@@ -491,12 +500,13 @@ function extractSwapPoints(txs, ca) {
     const pSol = (solAmt / Math.abs(tokDelta)) * 1_000_000;
     if (pSol <= 0 || pSol >= 500) continue;
     pts.push({ t: tx.blockTime, pSol });
+    signers.add(fp);
     volSol += solAmt;
     if (nowSec - tx.blockTime <= 300) {
       if (tokDelta > 0) buys5++; else sells5++;
     }
   }
-  return { pts, volSol, buys5, sells5, maxPoolWsol };
+  return { pts, volSol, buys5, sells5, maxPoolWsol, uniqueSigners: signers.size };
 }
 
 const recentInspectCache = new Map(); // ca -> { ts, data }
@@ -570,6 +580,7 @@ async function inspectTokenViaHelius(ca) {
     ohlcvCache.set(ca, {
       highUsd: Math.max(priceUsd, (highSol / 1_000_000) * lastSolUsd),
       lowUsd: Math.min(priceUsd, (lowSol / 1_000_000) * lastSolUsd),
+      uniqueSigners: recentParsed.uniqueSigners,
       source: 'helius_amm_2h',
       ts: Date.now(),
     });
@@ -598,6 +609,7 @@ async function inspectTokenViaHelius(ca) {
     buys5: recentParsed.buys5,
     sells5: recentParsed.sells5,
     chg5m: Number(chg5m.toFixed(1)),
+    uniqueSigners: recentParsed.uniqueSigners,
     createdMs,
   };
   recentInspectCache.set(ca, { ts: Date.now(), data: info });
@@ -615,7 +627,7 @@ async function discoverPoolsFromHelius(maxTokens = 8) {
     const seenInTx = new Set();
     for (const b of tx.meta?.postTokenBalances || []) {
       const m = b.mint;
-      if (m && m.length >= 32 && !IGNORED.has(m) && !oldMintCache.has(m) && !seenInTx.has(m)) {
+      if (m && m.length >= 32 && !IGNORED.has(m) && (!CONFIG.pumpOnly || m.endsWith('pump')) && !oldMintCache.has(m) && !seenInTx.has(m)) {
         seenInTx.add(m);
         counts.set(m, (counts.get(m) || 0) + 1);
       }
@@ -702,12 +714,13 @@ async function discoverPoolsFromGecko(diag = null) {
   }
   recordClusterCoins([...outMap.values()]);
 
-  // Inspect up to 3 missing TG coins in sweet-spot MC ($30K-$90K) that belong to an active cluster!
+  // Inspect up to 3 missing fresh ...pump TG coins in sweet-spot MC ($28K-$95K), clusters first!
   if (!diag) {
-    const missingClusterTg = tgRecent
-      .filter((t) => !outMap.has(t.ca) && !oldMintCache.has(t.ca) && t.mc >= 28_000 && t.mc <= 95_000 && getClusterStats(t).clusterCount >= 2)
-      .slice(-3);
-    for (const tc of missingClusterTg) {
+    const missingTg = tgRecent
+      .filter((t) => (!CONFIG.pumpOnly || t.ca.endsWith('pump')) && !outMap.has(t.ca) && !oldMintCache.has(t.ca) && t.mc >= 28_000 && t.mc <= 95_000)
+      .sort((a, b) => getClusterStats(b).clusterCount - getClusterStats(a).clusterCount)
+      .slice(0, 3);
+    for (const tc of missingTg) {
       const info = await inspectTokenViaHelius(tc.ca);
       if (info) outMap.set(tc.ca, info);
     }
@@ -1107,6 +1120,7 @@ async function traderLoop() {
           const qualified = [];
 
           for (const [ca, p] of poolsMap.entries()) {
+            if (CONFIG.pumpOnly && !ca.endsWith('pump')) continue;
             const lastEntry = state.enteredCas[ca] || 0;
             if (now - lastEntry < CONFIG.cooldownMs) continue;
             if (state.activeTrades.some((t) => t.ca === ca)) continue;
@@ -1175,7 +1189,13 @@ async function traderLoop() {
               continue;
             }
 
-            // Rule 2 (Mint/Freeze + Top-10 <= 20%)
+            const signers = cand.uniqueSigners ?? rng.uniqueSigners ?? 0;
+            if (signers > 0 && signers < CONFIG.minUniqueSigners) {
+              addLog(`[SKIP WASH] ${cand.symbol}: only ${signers} unique buyers (need >=${CONFIG.minUniqueSigners})`);
+              continue;
+            }
+
+            // Rule 2 (Mint/Freeze + Top-10 1%..20%)
             const safe = await checkSafetyCached(cand.ca);
             if (!safe.ok) {
               addLog(`[SKIP SAFETY] ${cand.symbol}: ${safe.reason}`);
@@ -1255,10 +1275,10 @@ function renderInnerHtml() {
   const activeClusters = getActiveClustersSummary().join(', ') || 'None in last 90m';
 
   return `
-  <h2>Solana Realtime Cluster & Golden Dip v4</h2>
+  <h2>Solana Pump-Only Realtime Cluster v5</h2>
   <span class="badge">${ist.isAfternoonPause ? 'AFTERNOON PAUSE (12-6 PM IST)' : 'PRIME WINDOW ACTIVE (6 PM - 12 PM IST)'}</span>
   <div style="font-size:12px;color:#38bdf8;margin-top:6px">⚡ Feed: Jup v3 (3s) + Helius WS (${wsStatus}) + gRPC (${grpcStatus}) • Last source: ${lastPriceSource} • Slots: ${state.activeTrades.length}/${CONFIG.maxOpenTrades}${state.activeTrades.length >= CONFIG.maxOpenTrades ? ' (FULL)' : ''}</div>
-  <div style="font-size:12px;color:#94a3b8;margin-top:4px">Last scan: ${state.lastScanIST} IST • Now: ${ist.str} IST • SOL:$${lastSolUsd.toFixed(0)} • MaxHold:90m (Stall:45m)</div>
+  <div style="font-size:12px;color:#94a3b8;margin-top:4px">Last scan: ${state.lastScanIST} IST • Now: ${ist.str} IST • SOL:$${lastSolUsd.toFixed(0)} • ...pump ONLY • Signers&gt;=38 • Top10 1-20%</div>
   <div style="font-size:12px;color:#fbbf24;margin-top:4px">🔥 Active 90m Clusters: ${activeClusters}</div>
   <div class="grid">
     <div class="card"><div class="lbl">Real-Sim Net PnL (After Fees)</div><div class="val" style="color:${netReal >= 0 ? '#22c55e' : '#ef4444'}">${netReal >= 0 ? '+' : ''}${netReal.toFixed(3)} SOL</div></div>
@@ -1275,7 +1295,7 @@ function renderInnerHtml() {
 
 function renderHtml() {
   const ist = getIstParts();
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Realtime Cluster & Golden Dip v3</title>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pump-Only Realtime Cluster v5</title>
   <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px;max-width:760px;margin:auto}h2{margin:0 0 6px} .badge{display:inline-block;padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700;background:${ist.isAfternoonPause ? '#78350f' : '#14532d'};color:#fff} .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:14px 0} .card{background:#1e293b;padding:12px;border-radius:10px} .lbl{font-size:12px;color:#94a3b8} .val{font-size:20px;font-weight:700;margin-top:4px} table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:10px;overflow:hidden;margin-bottom:16px} th,td{padding:10px;border-bottom:1px solid #334155;text-align:left;font-size:13px} th{color:#94a3b8;font-size:11px;text-transform:uppercase} pre{background:#020617;padding:10px;border-radius:8px;font-size:11px;overflow-x:auto;color:#94a3b8}</style></head>
   <body><div id="app">${renderInnerHtml()}</div>
   <script>setInterval(async()=>{if(document.hidden)return;try{const r=await fetch('/?partial=1');if(r.ok)document.getElementById('app').innerHTML=await r.text();}catch{}},4000);</script>
@@ -1294,7 +1314,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
-      version: 'v4-rugfix-90m',
+      version: 'v5-pump-only-final',
       service: 'solana-golden-paper',
       istTime: ist.str,
       windowStatus: ist.isAfternoonPause ? 'AFTERNOON_PAUSE_12_18_IST' : 'PRIME_ACTIVE',
@@ -1334,7 +1354,7 @@ const server = http.createServer((req, res) => {
           rpcOk = Boolean(safe.top10Pct !== null || safe.reason === 'Mint/Freeze not revoked');
           multiOk = multi.has(first.pairAddress);
           priceSource = multi.get(first.pairAddress)?.source || 'none';
-          sample = { symbol: first.symbol, mc: Math.round(first.mc), liq: Math.round(first.liq), rangeOk, rangeSource: rng?.source || 'none', safetyReason: safe.reason, top10Pct: safe.top10Pct, multiOk, priceSource };
+          sample = { symbol: first.symbol, caEndPump: first.ca.endsWith('pump'), mc: Math.round(first.mc), liq: Math.round(first.liq), uniqueSigners: first.uniqueSigners ?? rng?.uniqueSigners ?? null, rangeOk, rangeSource: rng?.source || 'none', safetyReason: safe.reason, top10Pct: safe.top10Pct, multiOk, priceSource };
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
