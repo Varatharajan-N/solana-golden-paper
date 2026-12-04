@@ -23,22 +23,25 @@ const CONFIG = {
   maxOpenTrades: 5,
   scanIntervalMs: 120_000,    // Scan every 2 mins (fits Helius 1M/mo free tier cleanly!)
   pricePollMs: 25_000,
-  minAgeMin: 8,
-  maxAgeMin: 240,             // Up to 4 hours fresh!
-  minMcUsd: 50_000,
-  maxMcUsd: 600_000,
-  minLiqUsd: 15_000,          // $15K+ (verified 55.6% WR in 120-coin study)
+  minAgeMin: 5,
+  maxAgeMin: 35,              // Fresh only! Cuts out stale >40m dumps
+  minMcUsd: 35_000,           // Catches $35K-$50K early cluster leaders
+  maxMcUsd: 88_000,           // Cuts out >$100K late dumps
+  minLiqUsd: 15_000,          // $15K+ liquidity floor
   minVol1hUsd: 20_000,
   maxTop10Pct: 20.0,
-  dipMinPct: -35.0,   // Golden Rule 1: Shallow Dip (-20% to -35%)
+  dipMinPct: -35.0,           // Standalone Golden Rule 1: Shallow Dip (-20% to -35%)
   dipMaxPct: -20.0,
-  maxMultFromLow: 2.5, // Golden Rule 4: Entry < 2.5x from launch/2h low
-  tp1Mult: 1.50,      // +50% Sell 50%
-  slMult: 0.72,       // -28% Hard SL
-  trailMult: 0.80,    // -20% Trailing Stop on moonbag (min 1.0x floor)
+  clusterDipMinPct: -38.0,    // Cluster THE ONE dip range (-12% to -38%)
+  clusterDipMaxPct: -12.0,
+  clusterWindowMs: 90 * 60 * 1000, // 90m rolling Cluster Swarm detection
+  maxMultFromLow: 2.5,        // Golden Rule 4: Entry < 2.5x from launch/2h low
+  tp1Mult: 1.55,              // +55% Sell 50%
+  slMult: 0.72,               // -28% Hard SL
+  trailMult: 0.72,            // -28% Wider Trailing Stop on moonbag (lets 6x-7x runners breathe!)
   maxHoldMs: 4 * 3600 * 1000,
-  feePct: 0.045,      // 4.5% real DEX fee + slippage
-  gasSol: 0.0025,     // Solana priority + Jito tip
+  feePct: 0.045,              // 4.5% real DEX fee + slippage
+  gasSol: 0.0025,             // Solana priority + Jito tip
   cooldownMs: 3 * 3600 * 1000,
 };
 
@@ -104,9 +107,97 @@ let state = {
   closedTrades: [],
   recentLogs: [],
   enteredCas: {}, // ca -> lastEntryMs
+  clusterSeen: {}, // ca -> { ca, symbol, name, keywords, ts, mc }
   lastScanIST: '-',
   lastScanCandidates: 0,
 };
+
+const CLUSTER_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'this', 'that', 'from', 'your', 'you', 'are', 'was',
+  'coin', 'token', 'sol', 'solana', 'pump', 'official', 'meme', 'memecoin', 'crypto',
+  'first', 'real', 'just', 'make', 'world', 'super', 'mega', 'baby', 'mini', 'meta',
+  'protocol', 'network', 'agent', 'labs', 'finance', 'capital', 'index', 'fund',
+  'new', 'fun', 'buy', 'good', 'best', 'based', 'king', 'god', 'man', 'boy', 'girl',
+  'dog', 'cat', 'inu', 'pepe', 'elon', 'trump', 'usd', 'usdc', 'ai', 'bot', 'app',
+  'safe', 'btc', 'eth', 'big', 'hot', 'top', 'one', 'two', 'all', 'day',
+]);
+
+function extractClusterKeywords(name, symbol) {
+  const clean = (s) => String(s || '').toLowerCase().replace(/&amp;|&lrm;/g, ' ').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const words = new Set();
+  for (const w of `${clean(name)} ${clean(symbol)}`.split(' ')) {
+    if (!w || w.length < 4 || CLUSTER_STOP_WORDS.has(w)) continue;
+    let stem = w;
+    if (stem.length >= 6 && stem.endsWith('tt')) stem = stem.slice(0, -1);
+    if (stem.length >= 5 && stem.endsWith('s')) stem = stem.slice(0, -1);
+    words.add(stem);
+    if (w.length >= 6) words.add(w.slice(0, 5));
+  }
+  const symNorm = clean(symbol).replace(/\s+/g, '');
+  if (symNorm.length >= 3 && !CLUSTER_STOP_WORDS.has(symNorm)) words.add(`SYM:${symNorm}`);
+  return [...words];
+}
+
+function recordClusterCoins(items) {
+  const now = Date.now();
+  if (!state.clusterSeen || typeof state.clusterSeen !== 'object') state.clusterSeen = {};
+  for (const [k, v] of Object.entries(state.clusterSeen)) {
+    if (!v || now - (v.ts || 0) > CONFIG.clusterWindowMs) delete state.clusterSeen[k];
+  }
+  for (const it of items) {
+    if (!it?.ca || IGNORED.has(it.ca)) continue;
+    const ageMs = it.createdMs ? now - it.createdMs : 0;
+    if (ageMs > CONFIG.clusterWindowMs) continue;
+    const kw = extractClusterKeywords(it.name || it.symbol, it.symbol);
+    if (!kw.length) continue;
+    const prev = state.clusterSeen[it.ca];
+    state.clusterSeen[it.ca] = {
+      ca: it.ca,
+      symbol: it.symbol || prev?.symbol || it.ca.slice(0, 6),
+      name: it.name || prev?.name || it.symbol || '',
+      keywords: [...new Set([...(prev?.keywords || []), ...kw])],
+      ts: it.createdMs || prev?.ts || now,
+      mc: Math.round(it.mc || prev?.mc || 0),
+    };
+  }
+}
+
+function getClusterStats(cand) {
+  const now = Date.now();
+  const kw = extractClusterKeywords(cand.name || cand.symbol, cand.symbol);
+  if (!kw.length || !state.clusterSeen) return { clusterCount: 1, clusterLabel: '' };
+  const peers = [];
+  const kwHits = new Map();
+  for (const item of Object.values(state.clusterSeen)) {
+    if (!item || item.ca === cand.ca || now - (item.ts || 0) > CONFIG.clusterWindowMs) continue;
+    const shared = kw.filter((k) => (item.keywords || []).includes(k));
+    if (shared.length) {
+      peers.push(item);
+      for (const s of shared) if (!s.startsWith('SYM:')) kwHits.set(s, (kwHits.get(s) || 0) + 1);
+    }
+  }
+  const topLabel = [...kwHits.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || cand.symbol || '';
+  return { clusterCount: peers.length + 1, clusterLabel: String(topLabel).toUpperCase().slice(0, 14) };
+}
+
+function getActiveClustersSummary() {
+  const now = Date.now();
+  const list = Object.values(state.clusterSeen || {}).filter((x) => x && now - (x.ts || 0) <= CONFIG.clusterWindowMs);
+  const kwCounts = new Map();
+  for (const it of list) {
+    for (const k of it.keywords || []) {
+      if (!k.startsWith('SYM:')) {
+        if (!kwCounts.has(k)) kwCounts.set(k, new Set());
+        kwCounts.get(k).add(it.ca);
+      }
+    }
+  }
+  return [...kwCounts.entries()]
+    .filter(([, cas]) => cas.size >= 2)
+    .sort((a, b) => b[1].size - a[1].size)
+    .slice(0, 4)
+    .map(([k, cas]) => `${k.toUpperCase()}(x${cas.size})`);
+}
 
 function addLog(msg) {
   const line = `[${getIstParts().str} IST] ${msg}`;
@@ -339,6 +430,7 @@ function parseGeckoPoolsResponse(j, outMap) {
     outMap.set(ca, {
       ca,
       symbol: tMeta.symbol || a.name?.split('/')[0]?.trim() || ca.slice(0, 6),
+      name: tMeta.name || a.name?.split('/')[0]?.trim() || tMeta.symbol || ca.slice(0, 6),
       pairAddress: poolAddr,
       priceUsd: Number(a.base_token_price_usd || 0),
       mc: Number(a.fdv_usd || a.market_cap_usd || 0),
@@ -458,12 +550,14 @@ async function inspectTokenViaHelius(ca) {
   const pRef = recentParsed.pts[recentParsed.pts.length - 1].pSol;
   const chg5m = pRef > 0 ? ((curSolPer1M - pRef) / pRef) * 100 : 0;
   const symbol = assetRes?.content?.metadata?.symbol || ca.slice(0, 6);
+  const name = assetRes?.content?.metadata?.name || symbol;
   const maxPoolWsol = Math.max(recentParsed.maxPoolWsol, midParsed.maxPoolWsol);
   const liq = maxPoolWsol > 0 ? Math.round(maxPoolWsol * 2 * lastSolUsd) : Math.round(mc * 0.15);
 
   return {
     ca,
     symbol,
+    name,
     pairAddress: ca,
     priceUsd,
     mc,
@@ -507,6 +601,40 @@ async function discoverPoolsFromHelius(maxTokens = 10) {
   return outMap;
 }
 
+async function fetchTelegramRecentCalls() {
+  const out = [];
+  const cutoffMs = Date.now() - CONFIG.clusterWindowMs;
+  try {
+    const r = await fetch('https://t.me/s/solearlytrending', {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) return out;
+    const html = await r.text();
+    const parts = html.split('<div class="tgme_widget_message_wrap');
+    const seen = new Set();
+    for (let i = 1; i < parts.length; i++) {
+      const part = parts[i];
+      const timeM = part.match(/<time datetime="([^"]+)"/);
+      const tgMs = timeM ? new Date(timeM[1]).getTime() : 0;
+      if (!tgMs || tgMs < cutoffMs) continue;
+      const textM = part.match(/<div class="tgme_widget_message_text\b[^>]*>([\s\S]*?)<\/div>/);
+      const text = textM ? textM[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').trim() : '';
+      if (!text.includes('New Trending')) continue;
+      const caM = part.match(/soulterminal\.ai\/token\/([1-9A-HJ-NP-Za-km-z]{32,44})/) || part.match(/solscan\.io\/token\/([1-9A-HJ-NP-Za-km-z]{32,44})/);
+      const ca = caM?.[1];
+      if (!ca || seen.has(ca)) continue;
+      seen.add(ca);
+      const nameM = text.match(/🔥\s*(?:&lrm;)?([^\n]+?)\s*New Trending/i);
+      const name = nameM ? nameM[1].replace(/&lrm;|&amp;/g, '').trim() : ca.slice(0, 6);
+      const mcM = text.match(/MC:\s*(?:&#036;|\$)([\d.]+)([KM]?)/i);
+      const mc = mcM ? parseFloat(mcM[1]) * (mcM[2].toUpperCase() === 'K' ? 1000 : mcM[2].toUpperCase() === 'M' ? 1000000 : 1) : 0;
+      out.push({ ca, symbol: name.slice(0, 14), name, createdMs: tgMs, mc });
+    }
+  } catch {}
+  return out;
+}
+
 async function discoverPoolsFromGecko(diag = null) {
   const outMap = new Map();
   const urls = [
@@ -526,12 +654,30 @@ async function discoverPoolsFromGecko(diag = null) {
     if (diag) diag.push({ u: primary.slice(-36), err: e.message });
   }
 
-  // ALWAYS run Helius PumpSwap AMM live discovery too (covers the 8m-240m sweet spot Gecko misses!)
+  // Feed Telegram @solearlytrending recent calls into Cluster Memory + discover missing Cluster Leaders
+  const tgRecent = await fetchTelegramRecentCalls();
+  recordClusterCoins(tgRecent);
+
+  // ALWAYS run Helius PumpSwap AMM live discovery too (covers the 5m-35m sweet spot Gecko misses!)
   const heliusMap = await discoverPoolsFromHelius(diag ? 6 : 10);
   for (const [k, v] of heliusMap.entries()) {
     if (!outMap.has(k)) outMap.set(k, v);
   }
-  if (diag) diag.push({ u: 'helius_pumpswap_amm', status: 200, pools: heliusMap.size });
+  recordClusterCoins([...outMap.values()]);
+
+  // Inspect up to 3 missing TG coins in sweet-spot MC ($30K-$90K) that belong to an active cluster!
+  if (!diag) {
+    const missingClusterTg = tgRecent
+      .filter((t) => !outMap.has(t.ca) && !oldMintCache.has(t.ca) && t.mc >= 28_000 && t.mc <= 95_000 && getClusterStats(t).clusterCount >= 2)
+      .slice(-3);
+    for (const tc of missingClusterTg) {
+      const info = await inspectTokenViaHelius(tc.ca);
+      if (info) outMap.set(tc.ca, info);
+    }
+    recordClusterCoins([...outMap.values()]);
+  }
+
+  if (diag) diag.push({ u: 'helius_pumpswap_amm', status: 200, pools: heliusMap.size, tg90m: tgRecent.length });
   return outMap;
 }
 
@@ -606,6 +752,14 @@ async function traderLoop() {
           }
           const curPrice = p.priceUsd;
           const curMc = p.mc || tr.lastMc;
+          const stepRatio = tr.lastPriceUsd > 0 ? curPrice / tr.lastPriceUsd : 1;
+          if ((stepRatio >= 2.2 || stepRatio <= 0.45) && !tr.pendingExtreme) {
+            tr.pendingExtreme = true;
+            remaining.push(tr); // require 2 consecutive polls on >2.2x single-tick jumps/drops
+            continue;
+          }
+          tr.pendingExtreme = false;
+
           const mult = curPrice / tr.entryPriceUsd;
           if (mult > tr.highestMult) {
             tr.highestMult = mult;
@@ -626,8 +780,8 @@ async function traderLoop() {
               tr.realizedHalfMult = 0.5 * CONFIG.tp1Mult;
               tr.moonPeakMult = mult;
               changed = true;
-              addLog(`[TP1 +50%] ${tr.symbol} hit ${mult.toFixed(2)}x (${fmtUsd(curMc)})! Sold 50%, trailing moonbag.`);
-              await sendTelegram(`🟡 <b>TP1 +50% HIT: ${tr.symbol}</b>\nSold 50% at ${fmtUsd(curMc)} (${mult.toFixed(2)}x). Initial locked!`);
+              addLog(`[TP1 +55%] ${tr.symbol} hit ${mult.toFixed(2)}x (${fmtUsd(curMc)})! Sold 50%, trailing moonbag (-28% wide trail).`);
+              await sendTelegram(`🟡 <b>TP1 +55% HIT: ${tr.symbol}</b>\nSold 50% at ${fmtUsd(curMc)} (${mult.toFixed(2)}x). Initial locked!`);
             } else if (now - tr.entryMs >= CONFIG.maxHoldMs) {
               closedNow = true;
               reason = '4h-Timeout';
@@ -635,14 +789,14 @@ async function traderLoop() {
             }
           } else {
             if (mult > tr.moonPeakMult) tr.moonPeakMult = mult;
-            const trailFloor = Math.max(1.0, tr.moonPeakMult * CONFIG.trailMult);
+            const trailFloor = Math.max(1.05, tr.moonPeakMult * CONFIG.trailMult);
             if (mult <= trailFloor) {
               closedNow = true;
-              reason = `TP1(+50%)+Trail(${tr.moonPeakMult.toFixed(2)}xPk)`;
+              reason = `TP1(+55%)+Trail(${tr.moonPeakMult.toFixed(2)}xPk)`;
               grossReturnMult = tr.realizedHalfMult + 0.5 * mult;
             } else if (now - tr.entryMs >= CONFIG.maxHoldMs) {
               closedNow = true;
-              reason = `TP1(+50%)+4hEnd`;
+              reason = `TP1(+55%)+4hEnd`;
               grossReturnMult = tr.realizedHalfMult + 0.5 * mult;
             }
           }
@@ -708,21 +862,30 @@ async function traderLoop() {
               p.chg5m >= -8 &&
               p.chg5m <= 35
             ) {
-              qualified.push({ ...p, ageMin: Math.round(ageMin) });
+              const cl = getClusterStats(p);
+              qualified.push({ ...p, ageMin: Math.round(ageMin), clusterCount: cl.clusterCount, clusterLabel: cl.clusterLabel });
             }
           }
 
           state.lastScanCandidates = qualified.length;
-          qualified.sort((a, b) => b.vol1h - a.vol1h);
+          // Prioritize CLUSTER THE ONE coins (>=2 peers in 90m) FIRST, then highest 1h volume!
+          qualified.sort((a, b) => {
+            const ac = a.clusterCount >= 2 ? 1 : 0;
+            const bc = b.clusterCount >= 2 ? 1 : 0;
+            if (bc !== ac) return bc - ac;
+            if (b.clusterCount !== a.clusterCount) return b.clusterCount - a.clusterCount;
+            return b.vol1h - a.vol1h;
+          });
           if (qualified.length > 0 || scanCycleIdx % 2 === 1) {
-            const topNames = qualified.slice(0, 4).map((x) => `${x.symbol}(${x.ageMin}m,$${Math.round(x.mc / 1000)}K)`).join(', ');
+            const topNames = qualified.slice(0, 4).map((x) => `${x.clusterCount >= 2 ? '🔥' : ''}${x.symbol}(${x.ageMin}m,$${Math.round(x.mc / 1000)}K${x.clusterCount >= 2 ? ',x' + x.clusterCount : ''})`).join(', ');
             const youngest = [...poolsMap.values()]
               .filter((x) => x.createdMs)
               .sort((a, b) => b.createdMs - a.createdMs)
               .slice(0, 3)
               .map((x) => `${x.symbol}(${Math.round((now - x.createdMs) / 60000)}m,$${Math.round(x.mc / 1000)}K,L$${Math.round(x.liq / 1000)}K,V$${Math.round(x.vol1h / 1000)}K,${x.buys5}B/${x.sells5}S)`)
               .join(' | ');
-            addLog(`Scan: ${poolsMap.size} pools -> ${qualified.length} qualified${topNames ? ' [' + topNames + ']' : ' | Youngest: ' + youngest}`);
+            const activeCl = getActiveClustersSummary().join(', ');
+            addLog(`Scan: ${poolsMap.size} pools -> ${qualified.length} qualified${topNames ? ' [' + topNames + ']' : ' | Youngest: ' + youngest}${activeCl ? ' | Clusters: ' + activeCl : ''}`);
           }
 
           for (const cand of qualified.slice(0, 6)) {
@@ -737,10 +900,12 @@ async function traderLoop() {
             }
             const dipPct = ((priceUsd - rng.highUsd) / rng.highUsd) * 100;
             const multFromLow = priceUsd / rng.lowUsd;
+            const isCluster = cand.clusterCount >= 2;
+            const dipMin = isCluster ? CONFIG.clusterDipMinPct : CONFIG.dipMinPct;
+            const dipMax = isCluster ? CONFIG.clusterDipMaxPct : CONFIG.dipMaxPct;
 
-            // Rule 1 (Shallow Dip -20..-35%) & Rule 4 (<2.5x from low)
-            if (dipPct > CONFIG.dipMaxPct || dipPct < CONFIG.dipMinPct) {
-              addLog(`[SKIP DIP] ${cand.symbol}: dip ${dipPct.toFixed(1)}% (need -20..-35%)`);
+            if (dipPct > dipMax || dipPct < dipMin) {
+              addLog(`[SKIP DIP] ${cand.symbol}${isCluster ? '[CL x' + cand.clusterCount + ']' : ''}: dip ${dipPct.toFixed(1)}% (need ${dipMax}..${dipMin}%)`);
               continue;
             }
             if (multFromLow > CONFIG.maxMultFromLow) {
@@ -761,6 +926,9 @@ async function traderLoop() {
               ca: cand.ca,
               poolAddress: cand.pairAddress,
               symbol: cand.symbol,
+              isCluster,
+              clusterSize: cand.clusterCount,
+              clusterLabel: cand.clusterLabel,
               ageAtEntryMin: cand.ageMin,
               entryTimeIST: ist.str,
               entryMs: now,
@@ -782,9 +950,10 @@ async function traderLoop() {
             };
             state.activeTrades.push(tr);
             state.enteredCas[cand.ca] = now;
-            addLog(`[ENTER] ${id} ${tr.symbol} (${tr.ageAtEntryMin}m) @ ${fmtUsd(tr.entryMc)} | Dip:${tr.dipPctAtEntry}% | Top10:${tr.top10Pct}% | ${tr.multFromLow}x low (${rng.source})`);
+            const tag = isCluster ? `CLUSTER(${cand.clusterLabel || 'SWARM'} x${cand.clusterCount})` : 'GOLDEN-DIP';
+            addLog(`[ENTER ${tag}] ${id} ${tr.symbol} (${tr.ageAtEntryMin}m) @ ${fmtUsd(tr.entryMc)} | Dip:${tr.dipPctAtEntry}% | Top10:${tr.top10Pct}% | ${tr.multFromLow}x low (${rng.source})`);
             await saveState(true);
-            await sendTelegram(`🔵 <b>GOLDEN PAPER BUY: ${tr.symbol} (${id})</b>\nCA: <code>${tr.ca}</code>\nMC: ${fmtUsd(tr.entryMc)} | Age: ${tr.ageAtEntryMin}m | Dip: ${tr.dipPctAtEntry}%\nTop10: ${tr.top10Pct}% | Liq: ${fmtUsd(tr.liqUsd)}\nSL: ${fmtUsd(tr.entryMc * CONFIG.slMult)} | TP1: ${fmtUsd(tr.entryMc * CONFIG.tp1Mult)}`);
+            await sendTelegram(`${isCluster ? '🔥' : '🔵'} <b>${tag} BUY: ${tr.symbol} (${id})</b>\nCA: <code>${tr.ca}</code>\nMC: ${fmtUsd(tr.entryMc)} | Age: ${tr.ageAtEntryMin}m | Dip: ${tr.dipPctAtEntry}%\nTop10: ${tr.top10Pct}% | Liq: ${fmtUsd(tr.liqUsd)}\nSL: ${fmtUsd(tr.entryMc * CONFIG.slMult)} | TP1: ${fmtUsd(tr.entryMc * CONFIG.tp1Mult)}`);
           }
         }
         await saveState(false);
@@ -808,20 +977,25 @@ function renderHtml() {
   const activeRows = state.activeTrades.map((t) => {
     const pct = ((t.lastMult - 1) * 100).toFixed(1);
     const col = t.lastMult >= 1 ? '#22c55e' : '#ef4444';
-    return `<tr><td><b>${t.symbol}</b> <small>(${t.id})</small><br><small>${t.ageAtEntryMin}m • Top10:${t.top10Pct}%</small></td><td>${fmtUsd(t.entryMc)}<br><small>Dip ${t.dipPctAtEntry}%</small></td><td>${fmtUsd(t.lastMc)}<br><b style="color:${col}">${pct >= 0 ? '+' : ''}${pct}%</b></td><td>${t.tp1Hit ? 'TP1 LOCKED' : 'Watching'}</td></tr>`;
+    const clTag = t.isCluster ? ` <span style="background:#b45309;color:#fff;padding:1px 6px;border-radius:4px;font-size:10px">CLUSTER x${t.clusterSize || 2}</span>` : '';
+    return `<tr><td><b>${t.symbol}</b> <small>(${t.id})</small>${clTag}<br><small>${t.ageAtEntryMin}m • Top10:${t.top10Pct}%</small></td><td>${fmtUsd(t.entryMc)}<br><small>Dip ${t.dipPctAtEntry}%</small></td><td>${fmtUsd(t.lastMc)}<br><b style="color:${col}">${pct >= 0 ? '+' : ''}${pct}%</b></td><td>${t.tp1Hit ? 'TP1 LOCKED' : 'Watching'}</td></tr>`;
   }).join('') || '<tr><td colspan="4" style="color:#94a3b8;text-align:center">No active trades right now</td></tr>';
 
   const closedRows = state.closedTrades.slice(0, 25).map((t) => {
     const col = t.realPnlSol > 0 ? '#22c55e' : '#ef4444';
-    return `<tr><td><b>${t.symbol}</b> <small>(${t.id})</small><br><small>${t.exitTimeIST}</small></td><td>${fmtUsd(t.entryMc)} -> ${fmtUsd(t.exitMc)}<br><small>${t.holdMins}m • ${t.reason}</small></td><td style="color:${col}"><b>${t.realPnlSol >= 0 ? '+' : ''}${t.realPnlSol.toFixed(3)} SOL</b><br><small>(Gross ${t.grossPct >= 0 ? '+' : ''}${t.grossPct}%)</small></td></tr>`;
+    const clTag = t.isCluster ? ` <span style="background:#b45309;color:#fff;padding:1px 5px;border-radius:4px;font-size:10px">CL x${t.clusterSize || 2}</span>` : '';
+    return `<tr><td><b>${t.symbol}</b> <small>(${t.id})</small>${clTag}<br><small>${t.exitTimeIST}</small></td><td>${fmtUsd(t.entryMc)} -> ${fmtUsd(t.exitMc)}<br><small>${t.holdMins}m • ${t.reason}</small></td><td style="color:${col}"><b>${t.realPnlSol >= 0 ? '+' : ''}${t.realPnlSol.toFixed(3)} SOL</b><br><small>(Gross ${t.grossPct >= 0 ? '+' : ''}${t.grossPct}%)</small></td></tr>`;
   }).join('') || '<tr><td colspan="3" style="color:#94a3b8;text-align:center">Waiting for first closed trade...</td></tr>';
 
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="20"><title>Golden Dip Paper Trader</title>
+  const activeClusters = getActiveClustersSummary().join(', ') || 'None in last 90m';
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="20"><title>Cluster & Golden Dip Paper Trader v2</title>
   <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px;max-width:760px;margin:auto}h2{margin:0 0 6px} .badge{display:inline-block;padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700;background:${ist.isAfternoonPause ? '#78350f' : '#14532d'};color:#fff} .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:14px 0} .card{background:#1e293b;padding:12px;border-radius:10px} .lbl{font-size:12px;color:#94a3b8} .val{font-size:20px;font-weight:700;margin-top:4px} table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:10px;overflow:hidden;margin-bottom:16px} th,td{padding:10px;border-bottom:1px solid #334155;text-align:left;font-size:13px} th{color:#94a3b8;font-size:11px;text-transform:uppercase} pre{background:#020617;padding:10px;border-radius:8px;font-size:11px;overflow-x:auto;color:#94a3b8}</style></head>
   <body>
-  <h2>Solana 4-Rule Golden Dip Paper Trader</h2>
+  <h2>Solana Cluster & Golden Dip Paper Trader v2</h2>
   <span class="badge">${ist.isAfternoonPause ? 'AFTERNOON PAUSE (12-6 PM IST)' : 'PRIME WINDOW ACTIVE (6 PM - 12 PM IST)'}</span>
-  <div style="font-size:12px;color:#94a3b8;margin-top:6px">Last scan: ${state.lastScanIST} IST • Started: ${state.startedAtIST} IST • Size: 0.50 SOL • Fees: -4.5% - 0.0025 SOL</div>
+  <div style="font-size:12px;color:#94a3b8;margin-top:6px">Last scan: ${state.lastScanIST} IST • Rules: MC $35K-$88K • Age 5-35m • Cluster THE ONE + Shallow Dip • Fees: -4.5% - 0.0025 SOL</div>
+  <div style="font-size:12px;color:#fbbf24;margin-top:4px">🔥 Active 90m Clusters: ${activeClusters}</div>
   <div class="grid">
     <div class="card"><div class="lbl">Real-Sim Net PnL (After Fees)</div><div class="val" style="color:${netReal >= 0 ? '#22c55e' : '#ef4444'}">${netReal >= 0 ? '+' : ''}${netReal.toFixed(3)} SOL</div></div>
     <div class="card"><div class="lbl">Win Rate (After Fees)</div><div class="val">${wr}% (${wins}W / ${losses}L)</div></div>
@@ -843,6 +1017,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
+      version: 'v2-cluster-35k-88k',
       service: 'solana-golden-paper',
       istTime: ist.str,
       windowStatus: ist.isAfternoonPause ? 'AFTERNOON_PAUSE_12_18_IST' : 'PRIME_ACTIVE',
@@ -851,6 +1026,7 @@ const server = http.createServer((req, res) => {
       closedTrades: state.closedTrades.length,
       wins,
       openTrades: state.activeTrades.length,
+      activeClusters: getActiveClustersSummary(),
       lastScanIST: state.lastScanIST,
     }));
     return;
@@ -867,7 +1043,7 @@ const server = http.createServer((req, res) => {
         const rpcHealth = await rpcCall('getSlot', []);
         const poolsMap = await discoverPoolsFromGecko(diag);
         const poolsList = [...poolsMap.values()].sort((a, b) => b.vol1h - a.vol1h);
-        const first = poolsList.find((x) => x.mc >= 50000 && x.mc <= 600000) || poolsList[0];
+        const first = poolsList.find((x) => x.mc >= CONFIG.minMcUsd && x.mc <= CONFIG.maxMcUsd) || poolsList[0];
         let rangeOk = false, rpcOk = false, multiOk = false, sample = null;
         if (first) {
           const rng = await fetch2hRange(first.ca, first.pairAddress, first.priceUsd);
