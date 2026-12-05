@@ -15,7 +15,7 @@ const IGNORED = new Set([
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CONFIG = {
-  version: 'v7-antiburner-hybrid',
+  version: 'v7.1-antiburner-hybrid',
   tradeSizeSol: 0.25,          // Sweet spot: low fixed-fee impact (<1%) & low slippage
   initialBankrollSol: 10.0,
   maxOpenTrades: 5,
@@ -392,6 +392,12 @@ async function getHeliusSwapPrice(ca) {
   return { prices, latestPoolWsol };
 }
 
+async function fetchTokenSupply(ca) {
+  const res = await rpcCall('getTokenSupply', [ca]);
+  const ui = Number(res?.value?.uiAmount || 0);
+  return ui > 0 ? ui : 1_000_000_000;
+}
+
 async function fetchActivePrices(trades) {
   const byPool = new Map();
   if (!trades.length) return byPool;
@@ -402,7 +408,8 @@ async function fetchActivePrices(trades) {
   for (const t of trades) {
     const pUsd = jupMap.get(t.ca);
     if (pUsd > 0 && t.entryPriceUsd > 0) {
-      byPool.set(t.poolAddress, { priceUsd: pUsd, mc: Math.round(t.entryMc * (pUsd / t.entryPriceUsd)), source: 'jup_v3' });
+      const mc = t.tokenSupply > 0 ? Math.round(pUsd * t.tokenSupply) : Math.round(t.entryMc * (pUsd / t.entryPriceUsd));
+      byPool.set(t.poolAddress, { priceUsd: pUsd, mc, source: 'jup_v3' });
     }
   }
 
@@ -419,11 +426,25 @@ async function fetchActivePrices(trades) {
         for (const item of j?.data || []) {
           const a = item.attributes || {};
           if (a.address && Number(a.base_token_price_usd) > 0) {
-            byPool.set(a.address, { priceUsd: Number(a.base_token_price_usd), mc: Number(a.fdv_usd || a.market_cap_usd || 0), source: 'gecko_multi' });
+            const pUsd = Number(a.base_token_price_usd);
+            const tMatch = trades.find((x) => x.poolAddress === a.address);
+            const mc = tMatch?.tokenSupply > 0 ? Math.round(pUsd * tMatch.tokenSupply) : Number(a.fdv_usd || a.market_cap_usd || 0);
+            byPool.set(a.address, { priceUsd: pUsd, mc, source: 'gecko_multi' });
           }
         }
       }
     } catch {}
+  }
+
+  // Tier 2.5: DexScreener fallback (avoids noisy single-tx Helius spikes)
+  for (const t of trades) {
+    if (byPool.has(t.poolAddress)) continue;
+    const dex = await fetchDexPair(t.ca);
+    const dPrice = Number(dex?.priceUsd || 0);
+    if (dPrice > 0) {
+      const mc = t.tokenSupply > 0 ? Math.round(dPrice * t.tokenSupply) : Math.round(Number(dex?.fdv || dex?.marketCap || 0));
+      byPool.set(t.poolAddress, { priceUsd: dPrice, mc, source: 'dexscreener' });
+    }
   }
 
   // Tier 3: Helius swap fallback + LP Rug detection
@@ -434,7 +455,8 @@ async function fetchActivePrices(trades) {
       const top = prices.slice(0, Math.min(5, prices.length)).sort((a, b) => a - b);
       const estPriceUsd = (top[Math.floor(top.length / 2)] / 1_000_000) * lastSolUsd;
       if (estPriceUsd > 0 && t.entryPriceUsd > 0) {
-        byPool.set(t.poolAddress, { priceUsd: estPriceUsd, mc: Math.round(t.entryMc * (estPriceUsd / t.entryPriceUsd)), source: 'helius_live' });
+        const mc = t.tokenSupply > 0 ? Math.round(estPriceUsd * t.tokenSupply) : Math.round(t.entryMc * (estPriceUsd / t.entryPriceUsd));
+        byPool.set(t.poolAddress, { priceUsd: estPriceUsd, mc, source: 'helius_live' });
       }
     } else if (Date.now() - t.entryMs >= 5 * 60_000) {
       byPool.set(t.poolAddress, { deadRug: true, priceUsd: t.entryPriceUsd * 0.05, mc: Math.round(t.entryMc * 0.05), source: 'lp_rug_check' });
@@ -711,23 +733,27 @@ async function traderLoop() {
               continue;
             }
 
+            const tokenSupply = await fetchTokenSupply(c.ca);
+            const entryMcExact = Math.round(priceUsd * tokenSupply);
+
             const id = `AB-${String(tradeSeq++).padStart(3, '0')}`;
             const tr = {
               id,
               ca: c.ca,
               poolAddress: dex.pairAddress,
               symbol: dex.baseToken?.symbol || c.symbol,
+              tokenSupply: Math.round(tokenSupply),
               entryTimeIST: ist.str,
               entryMs: now,
               entryPriceUsd: priceUsd,
-              entryMc: curMc,
+              entryMc: entryMcExact,
               liqUsd: Math.round(liqUsd),
               checkedBuyers: audit.checked,
               freshBurners: audit.fresh,
               highestMult: 1.0,
-              highestMc: curMc,
+              highestMc: entryMcExact,
               lastPriceUsd: priceUsd,
-              lastMc: curMc,
+              lastMc: entryMcExact,
               lastMult: 1.0,
               tp1Hit: false,
               realizedHalfMult: 0,
