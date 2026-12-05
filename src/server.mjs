@@ -15,7 +15,7 @@ const IGNORED = new Set([
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CONFIG = {
-  version: 'v7.1-antiburner-hybrid',
+  version: 'v7.2-antiburner-hybrid',
   tradeSizeSol: 0.25,          // Sweet spot: low fixed-fee impact (<1%) & low slippage
   initialBankrollSol: 10.0,
   maxOpenTrades: 5,
@@ -214,16 +214,46 @@ async function fetchJupiterPricesV3(cas) {
 }
 
 async function fetchDexPair(ca) {
-  try {
-    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${ca}`, { signal: AbortSignal.timeout(6000) });
-    if (!r.ok) return null;
-    const j = await r.json();
-    const pairs = (j?.pairs || []).filter((p) => p.chainId === 'solana');
-    pairs.sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
-    return pairs[0] || null;
-  } catch {
-    return null;
+  const hdrs = { 'User-Agent': 'Mozilla/5.0 (compatible; SolanaPaper/1.0)', Accept: 'application/json' };
+  for (const url of [
+    `https://api.dexscreener.com/tokens/v1/solana/${ca}`,
+    `https://api.dexscreener.com/latest/dex/tokens/${ca}`,
+  ]) {
+    try {
+      const r = await fetch(url, { headers: hdrs, signal: AbortSignal.timeout(6000) });
+      if (!r.ok) continue;
+      const j = await r.json();
+      const rawPairs = Array.isArray(j) ? j : (j?.pairs || []);
+      const pairs = rawPairs.filter((p) => p.chainId === 'solana');
+      pairs.sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
+      if (pairs[0]?.pairAddress) return { ...pairs[0], _source: 'dexscreener' };
+    } catch {}
   }
+  // Fallback: GeckoTerminal token pools (works cleanly when DexScreener rate-limits shared IPs)
+  try {
+    const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
+      headers: hdrs,
+      signal: AbortSignal.timeout(6000),
+    });
+    if (r.ok) {
+      const j = await r.json();
+      const pools = (j?.data || []).slice().sort((a, b) => Number(b?.attributes?.reserve_in_usd || 0) - Number(a?.attributes?.reserve_in_usd || 0));
+      const a = pools[0]?.attributes;
+      if (a?.address) {
+        return {
+          pairAddress: a.address,
+          liquidity: { usd: Number(a.reserve_in_usd || 0) },
+          priceUsd: Number(a.base_token_price_usd || 0),
+          fdv: Number(a.fdv_usd || a.market_cap_usd || 0),
+          marketCap: Number(a.market_cap_usd || a.fdv_usd || 0),
+          pairCreatedAt: a.pool_created_at ? new Date(a.pool_created_at).getTime() : 0,
+          baseToken: { symbol: (a.name || '').split('/')[0]?.trim() || '' },
+          _source: 'gecko',
+        };
+      }
+    }
+  } catch {}
+  return null;
 }
 
 async function fetchTelegramCalls() {
@@ -719,9 +749,13 @@ async function traderLoop() {
             const jupMap = await fetchJupiterPricesV3([c.ca]);
             const priceUsd = jupMap.get(c.ca) || Number(dex?.priceUsd || 0);
 
-            if (!dex?.pairAddress || !priceUsd || liqUsd < CONFIG.minLiqUsd) {
+            if (!dex?.pairAddress || !priceUsd) {
+              addLog(`[API RETRY] ${c.symbol}: pool/price unavailable, retrying next scan`);
+              continue;
+            }
+            if (liqUsd < CONFIG.minLiqUsd) {
               state.checkedTgCas[c.ca] = { ts: now, status: 'SKIP_LIQ' };
-              addLog(`[SKIP LIQ] ${c.symbol}: Liq=${fmtUsd(liqUsd)} (<${fmtUsd(CONFIG.minLiqUsd)})`);
+              addLog(`[SKIP LIQ] ${c.symbol}: Liq=${fmtUsd(liqUsd)} (<${fmtUsd(CONFIG.minLiqUsd)}) [${dex._source || 'dex'}]`);
               continue;
             }
 
