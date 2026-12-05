@@ -15,7 +15,7 @@ const IGNORED = new Set([
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CONFIG = {
-  version: 'v7.2-antiburner-hybrid',
+  version: 'v7.3-antiburner-hybrid',
   tradeSizeSol: 0.25,          // Sweet spot: low fixed-fee impact (<1%) & low slippage
   initialBankrollSol: 10.0,
   maxOpenTrades: 5,
@@ -213,47 +213,60 @@ async function fetchJupiterPricesV3(cas) {
   return prices;
 }
 
-async function fetchDexPair(ca) {
-  const hdrs = { 'User-Agent': 'Mozilla/5.0 (compatible; SolanaPaper/1.0)', Accept: 'application/json' };
+async function fetchDexPair(ca, diagOut = null) {
+  const hdrs = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', Accept: 'application/json' };
+  let best = null;
   for (const url of [
     `https://api.dexscreener.com/tokens/v1/solana/${ca}`,
     `https://api.dexscreener.com/latest/dex/tokens/${ca}`,
   ]) {
     try {
       const r = await fetch(url, { headers: hdrs, signal: AbortSignal.timeout(6000) });
+      if (diagOut) diagOut.push(`dex:${r.status}`);
       if (!r.ok) continue;
       const j = await r.json();
       const rawPairs = Array.isArray(j) ? j : (j?.pairs || []);
       const pairs = rawPairs.filter((p) => p.chainId === 'solana');
       pairs.sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
-      if (pairs[0]?.pairAddress) return { ...pairs[0], _source: 'dexscreener' };
-    } catch {}
-  }
-  // Fallback: GeckoTerminal token pools (works cleanly when DexScreener rate-limits shared IPs)
-  try {
-    const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
-      headers: hdrs,
-      signal: AbortSignal.timeout(6000),
-    });
-    if (r.ok) {
-      const j = await r.json();
-      const pools = (j?.data || []).slice().sort((a, b) => Number(b?.attributes?.reserve_in_usd || 0) - Number(a?.attributes?.reserve_in_usd || 0));
-      const a = pools[0]?.attributes;
-      if (a?.address) {
-        return {
-          pairAddress: a.address,
-          liquidity: { usd: Number(a.reserve_in_usd || 0) },
-          priceUsd: Number(a.base_token_price_usd || 0),
-          fdv: Number(a.fdv_usd || a.market_cap_usd || 0),
-          marketCap: Number(a.market_cap_usd || a.fdv_usd || 0),
-          pairCreatedAt: a.pool_created_at ? new Date(a.pool_created_at).getTime() : 0,
-          baseToken: { symbol: (a.name || '').split('/')[0]?.trim() || '' },
-          _source: 'gecko',
-        };
+      if (pairs[0]?.pairAddress) {
+        best = { ...pairs[0], _source: 'dexscreener' };
+        break;
       }
+    } catch (e) {
+      if (diagOut) diagOut.push(`dex:err:${e.message}`);
     }
-  } catch {}
-  return null;
+  }
+  // Also check GeckoTerminal if DexScreener failed OR reported missing/low liquidity (< minLiqUsd)
+  if (!best || Number(best.liquidity?.usd || 0) < CONFIG.minLiqUsd) {
+    try {
+      const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
+        headers: hdrs,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (diagOut) diagOut.push(`gecko:${r.status}`);
+      if (r.ok) {
+        const j = await r.json();
+        const pools = (j?.data || []).slice().sort((a, b) => Number(b?.attributes?.reserve_in_usd || 0) - Number(a?.attributes?.reserve_in_usd || 0));
+        const a = pools[0]?.attributes;
+        if (a?.address) {
+          const gk = {
+            pairAddress: a.address,
+            liquidity: { usd: Number(a.reserve_in_usd || 0) },
+            priceUsd: Number(a.base_token_price_usd || 0),
+            fdv: Number(a.fdv_usd || a.market_cap_usd || 0),
+            marketCap: Number(a.market_cap_usd || a.fdv_usd || 0),
+            pairCreatedAt: a.pool_created_at ? new Date(a.pool_created_at).getTime() : 0,
+            baseToken: { symbol: (a.name || '').split('/')[0]?.trim() || '' },
+            _source: 'gecko',
+          };
+          if (!best || Number(gk.liquidity.usd) > Number(best.liquidity?.usd || 0)) best = gk;
+        }
+      }
+    } catch (e) {
+      if (diagOut) diagOut.push(`gecko:err:${e.message}`);
+    }
+  }
+  return best;
 }
 
 async function fetchTelegramCalls() {
@@ -902,11 +915,15 @@ const server = http.createServer((req, res) => {
         const calls = await fetchTelegramCalls();
         const pumpCalls = calls.filter((c) => c.ca.endsWith('pump'));
         let auditSample = null;
+        const sampleCa = pumpCalls[0]?.ca || '4p8HC2BvjEzdo1BpBL35Vn1CA9jpuf9nQq1BVFc2pump';
+        const diag = [];
+        const dex = await fetchDexPair(sampleCa, diag);
         if (pumpCalls[0]) {
-          const dex = await fetchDexPair(pumpCalls[0].ca);
           const gradSec = dex?.pairCreatedAt ? Math.floor(dex.pairCreatedAt / 1000) : pumpCalls[0].tgSec;
           const a = await auditAntiBurner(pumpCalls[0].ca, pumpCalls[0].tgSec, gradSec);
-          auditSample = { symbol: pumpCalls[0].symbol, ca: pumpCalls[0].ca, liqUsd: Math.round(dex?.liquidity?.usd || 0), ...a };
+          auditSample = { symbol: pumpCalls[0].symbol, ca: pumpCalls[0].ca, liqUsd: Math.round(dex?.liquidity?.usd || 0), source: dex?._source || 'none', diag, ...a };
+        } else {
+          auditSample = { symbol: 'Satoshi(probe)', ca: sampleCa, liqUsd: Math.round(dex?.liquidity?.usd || 0), source: dex?._source || 'none', diag };
         }
         await saveState(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
