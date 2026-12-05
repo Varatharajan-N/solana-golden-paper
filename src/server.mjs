@@ -15,7 +15,7 @@ const IGNORED = new Set([
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CONFIG = {
-  version: 'v7.3-antiburner-hybrid',
+  version: 'v7.4-antiburner-hybrid',
   tradeSizeSol: 0.25,          // Sweet spot: low fixed-fee impact (<1%) & low slippage
   initialBankrollSol: 10.0,
   maxOpenTrades: 5,
@@ -187,6 +187,7 @@ async function sendTelegram(text) {
 
 let lastSolUsd = 67.0;
 let lastSolUsdFetchMs = 0;
+const lastJupDetails = new Map();
 
 async function fetchJupiterPricesV3(cas) {
   const prices = new Map();
@@ -205,12 +206,57 @@ async function fetchJupiterPricesV3(cas) {
         lastSolUsdFetchMs = Date.now();
       }
       for (const ca of cas) {
-        const p = Number(j?.[ca]?.usdPrice || 0);
-        if (p > 0) prices.set(ca, p);
+        const entry = j?.[ca];
+        const p = Number(entry?.usdPrice || 0);
+        if (p > 0) {
+          prices.set(ca, p);
+          lastJupDetails.set(ca, {
+            usdPrice: p,
+            liquidity: Number(entry?.liquidity || 0),
+            createdAt: entry?.createdAt || '',
+          });
+          if (lastJupDetails.size > 500) lastJupDetails.clear();
+        }
       }
     } catch {}
   }
   return prices;
+}
+
+async function getHeliusPoolInfo(ca) {
+  const res = await rpcCall('getTransactionsForAddress', [
+    ca,
+    { transactionDetails: 'full', encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, limit: 25, sortOrder: 'desc', filters: { status: 'succeeded' } },
+  ]);
+  for (const tx of res?.data || []) {
+    if (!tx || tx.meta?.err) continue;
+    const rawKeys = tx?.transaction?.message?.accountKeys || [];
+    const fp = typeof rawKeys[0] === 'string' ? rawKeys[0] : rawKeys[0]?.pubkey;
+    if (!fp) continue;
+    const byOwner = new Map();
+    for (const b of tx.meta?.postTokenBalances || []) {
+      const ow = b.owner;
+      if (!ow || ow === fp) continue;
+      if (!byOwner.has(ow)) byOwner.set(ow, {});
+      byOwner.get(ow)[b.mint] = Number(b.uiTokenAmount?.uiAmount || 0);
+    }
+    let bestPool = null;
+    for (const [ow, m] of byOwner.entries()) {
+      const wsol = m[WSOL] || 0;
+      const tok = m[ca] || 0;
+      if (wsol >= 1 && wsol < 5000 && tok > 0) {
+        if (!bestPool || wsol > bestPool.wsol) bestPool = { owner: ow, wsol };
+      }
+    }
+    if (bestPool) {
+      return {
+        pairAddress: bestPool.owner,
+        liqUsd: Math.round(bestPool.wsol * 2 * lastSolUsd),
+        blockTime: tx.blockTime || 0,
+      };
+    }
+  }
+  return null;
 }
 
 async function fetchDexPair(ca, diagOut = null) {
@@ -221,7 +267,7 @@ async function fetchDexPair(ca, diagOut = null) {
     `https://api.dexscreener.com/latest/dex/tokens/${ca}`,
   ]) {
     try {
-      const r = await fetch(url, { headers: hdrs, signal: AbortSignal.timeout(6000) });
+      const r = await fetch(url, { headers: hdrs, signal: AbortSignal.timeout(5000) });
       if (diagOut) diagOut.push(`dex:${r.status}`);
       if (!r.ok) continue;
       const j = await r.json();
@@ -236,12 +282,12 @@ async function fetchDexPair(ca, diagOut = null) {
       if (diagOut) diagOut.push(`dex:err:${e.message}`);
     }
   }
-  // Also check GeckoTerminal if DexScreener failed OR reported missing/low liquidity (< minLiqUsd)
+  // Check GeckoTerminal if DexScreener failed OR reported missing/low liquidity
   if (!best || Number(best.liquidity?.usd || 0) < CONFIG.minLiqUsd) {
     try {
       const r = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/tokens/${ca}/pools?page=1`, {
         headers: hdrs,
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(5000),
       });
       if (diagOut) diagOut.push(`gecko:${r.status}`);
       if (r.ok) {
@@ -264,6 +310,25 @@ async function fetchDexPair(ca, diagOut = null) {
       }
     } catch (e) {
       if (diagOut) diagOut.push(`gecko:err:${e.message}`);
+    }
+  }
+  // Fallback when DexScreener & Gecko both fail/429 on shared IP: dedicated Helius pool + Jupiter Price v3
+  if (!best || Number(best.liquidity?.usd || 0) === 0) {
+    await fetchJupiterPricesV3([ca]);
+    const jd = lastJupDetails.get(ca);
+    const hp = await getHeliusPoolInfo(ca);
+    if (diagOut) diagOut.push(`helius:${hp ? hp.liqUsd : 'none'},jup:${jd ? Math.round(jd.liquidity) : 'none'}`);
+    const liq = Math.max(Number(hp?.liqUsd || 0), Number(jd?.liquidity || 0));
+    if (hp || jd?.usdPrice > 0) {
+      return {
+        pairAddress: best?.pairAddress || hp?.pairAddress || ca,
+        liquidity: { usd: liq },
+        priceUsd: jd?.usdPrice || best?.priceUsd || 0,
+        fdv: best?.fdv || 0,
+        pairCreatedAt: best?.pairCreatedAt || (jd?.createdAt ? new Date(jd.createdAt).getTime() : 0),
+        baseToken: best?.baseToken || { symbol: '' },
+        _source: hp && Number(hp.liqUsd) >= Number(jd?.liquidity || 0) ? 'helius_pool' : 'jup_v3',
+      };
     }
   }
   return best;
